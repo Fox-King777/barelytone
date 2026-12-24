@@ -22,6 +22,7 @@ LIB.mkdir(exist_ok=True)
 app = FastAPI(title="Barelytone")
 jobs = ThreadPoolExecutor(max_workers=1)  # one song at a time: the models want the whole GPU
 meta_lock = threading.Lock()
+upgrade_lock = threading.Lock()
 
 
 def set_meta(sid: str, **kw) -> dict:
@@ -107,7 +108,12 @@ def add_song(file: UploadFile | None = File(None), url: str | None = Form(None))
 
 @app.get("/api/songs/{sid}/analysis")
 def analysis(sid: str):
-    return FileResponse(song_dir(sid) / "analysis.json", media_type="application/json")
+    d = song_dir(sid)
+    if not (d / "analysis.json").exists():
+        raise HTTPException(409, "Song is not processed yet")
+    with upgrade_lock:
+        pipeline.upgrade(d)
+    return FileResponse(d / "analysis.json", media_type="application/json")
 
 
 @app.get("/api/songs/{sid}/stems/{stem}")

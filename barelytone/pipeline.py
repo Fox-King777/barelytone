@@ -8,13 +8,14 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .analysis import beat_grid, chords_from_chroma, f0_to_notes
+from .analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes
 
 STEMS = ["lead", "backing", "drums", "bass", "other"]
 MODELS = Path.home() / ".cache" / "barelytone" / "models"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 SR, HOP = 22050, 512
+VERSION = 2  # analysis.json format; see upgrade()
 
 
 def convert(upload: Path, out: Path):
@@ -90,18 +91,26 @@ def transcribe_lyrics(y):
 
 
 def detect_chords(stems: Path):
+    """Chord labels and the song key, from the instrument and bass stems on the drum beat grid."""
     import librosa
 
     drums, _ = librosa.load(stems / "drums.flac", sr=SR)
-    harmonic = librosa.load(stems / "bass.flac", sr=SR)[0] + librosa.load(stems / "other.flac", sr=SR)[0]
-    chroma = librosa.feature.chroma_cqt(y=harmonic, sr=SR, hop_length=HOP)
+    bass, _ = librosa.load(stems / "bass.flac", sr=SR)
+    other, _ = librosa.load(stems / "other.flac", sr=SR)
+    # The bass stays out of the harmony chroma: its overtones add major thirds that are not
+    # being played (Bbm7 reads as Bbmaj7). It only votes for the root.
+    chroma = librosa.feature.chroma_cqt(y=other, sr=SR, hop_length=HOP)
+    bass_chroma = librosa.feature.chroma_cqt(y=bass, sr=SR, hop_length=HOP)
     _, beats = librosa.beat.beat_track(y=drums, sr=SR, hop_length=HOP)
-    if len(beats) < 8:  # no usable drums: fall back to a half-second grid
-        beats = np.arange(0, chroma.shape[1], int(0.5 * SR / HOP))
-    frames = librosa.util.fix_frames(beats, x_min=0, x_max=chroma.shape[1])
     frames = beat_grid(beats, chroma.shape[1], default_step=0.5 * SR / HOP)
-    synced = librosa.util.sync(chroma, frames, aggregate=np.median, pad=False)
-    return chords_from_chroma(synced, librosa.frames_to_time(frames, sr=SR, hop_length=HOP))
+    sync = lambda x: librosa.util.sync(x, frames, aggregate=np.median, pad=False)  # noqa: E731
+    level = lambda y: sync(librosa.feature.rms(y=y, frame_length=2048, hop_length=HOP))[0]  # noqa: E731
+    synced, synced_bass, loud, bass_loud = sync(chroma), sync(bass_chroma), level(other), level(bass)
+    key = estimate_key(synced[:, loud >= 0.1 * loud.max()])
+    synced[:, loud < 0.03 * loud.max()] = 0  # silence: no chord
+    synced_bass[:, bass_loud < 0.1 * bass_loud.max()] = 0  # no bass playing: no vote
+    chords = chords_from_chroma(synced, librosa.frames_to_time(frames, sr=SR, hop_length=HOP), synced_bass)
+    return chords, key
 
 
 def analyze(d: Path, step):
@@ -116,8 +125,27 @@ def analyze(d: Path, step):
     chords = detect_chords(d / "stems")
     analysis = {"duration": round(len(y) / SR, 3), "hop": HOP / SR, "notes": notes, "f0": f0, "words": words, "chords": chords}
     (d / "analysis.json").write_text(json.dumps(analysis))
+    chords, key = detect_chords(d / "stems")
+    analysis = {
+        "v": VERSION, "duration": round(len(y) / SR, 3), "hop": HOP / SR,
+        "notes": notes, "f0": f0, "words": words, "chords": chords, "key": key,
+    }
+    _write_json(d / "analysis.json", analysis)
 
 
+def _write_json(p: Path, data):
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(p)
+def upgrade(d: Path):
+    """Bring a song analysed by an older version up to date (re-runs only what changed)."""
+    p = d / "analysis.json"
+    analysis = json.loads(p.read_text())
+    if analysis.get("v", 1) < 2:  # v2: richer chords, song key
+        analysis["chords"], analysis["key"] = detect_chords(d / "stems")
+    if analysis.get("v", 1) < VERSION:
+        analysis["v"] = VERSION
+        _write_json(p, analysis)
 
 
 def render(src: Path, out: Path, semitones: int, speed: float):
