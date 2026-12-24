@@ -1,38 +1,44 @@
-# SingBuddy
+# Barelytone
 
-A local practice tool for learning to sing a song. Give it an audio file or a YouTube / Spotify link; it splits the song into stems, transcribes the vocal melody, lyrics and chords, and shows them on a piano roll with your live microphone pitch drawn on top.
+A local practice tool for learning to sing a song. Give it an audio file or a YouTube link; it splits the song into stems, transcribes the vocal melody, lyrics and chords, and shows them on a piano roll with your live microphone pitch drawn on top.
 
 ## Run
 
 Needs [uv](https://docs.astral.sh/uv/), `ffmpeg` (`brew install ffmpeg`) and, for YouTube links, `node` or `deno`.
 
 ```sh
-uv run uvicorn singbuddy.server:app --port 8765
+uv run python -m barelytone
 ```
 
-Open <http://localhost:8765> in Chrome and use headphones when the mic is on, otherwise the mic hears the music.
+This starts the server and opens <http://localhost:8765> in your browser (Chrome works best). Add a song by dropping an audio file on the page or pasting a YouTube link; it opens by itself when processing finishes. Use headphones when the mic is on, otherwise the mic hears the music.
 
-The first song downloads about 2 GB of models to `~/.cache/singbuddy` and `~/.cache/huggingface`. Processing a four-minute song takes roughly five minutes on an Apple Silicon Mac; after that it opens instantly from `library/`.
+The first song downloads about 2 GB of models to `~/.cache/barelytone` and `~/.cache/huggingface`. Processing a four-minute song takes roughly five minutes on an Apple Silicon Mac; after that it opens instantly from `library/`.
 
 ## What it does
 
 - **Stems and mixer**: lead vocal, backing vocals, drums, bass, instruments, each with mute, solo and volume.
 - **Piano roll**: vocal notes labelled with scientific pitch names (F2, C4), the singer's pitch curve behind them, lyrics underneath and chords on top, all on one time axis.
+- **Lyrics**: the line being sung is shown large above the roll, word by word, with the next line under it. The real lyrics are looked up online (lrclib.net and lyrics.ovh) by song title and used as they are; speech recognition only supplies the timing, and is shown itself only as the fallback when no lyrics are found. **Fix lyrics** lets you search by title and artist or paste the lyrics yourself.
+- **Chords and key**: major, minor, 7, maj7, m7, sus2, sus4 and dim chords, plus the song's key; both follow the transposition and are spelled with flats in flat keys.
 - **Live pitch**: your voice is drawn over the target line, green when it matches the note in the right octave, yellow when it does not.
 - **Key**: shift the whole song by semitones or octaves without changing tempo. **Target octave** moves only the notes and guide melody, for singing a song an octave away from the original singer.
-- **Practice**: A-B loop (buttons, or shift-drag on the roll), pitch-preserving speed, a guide melody synth, your comfortable range shaded on the roll (notes outside it turn orange), record a take and A/B it against the original vocal.
+- **Edit notes & lyrics** (`E`): fix the guide by hand. Drag a note to move it in time or pitch, drag its ends to resize, drag on empty space to draw a new one, select one and press Delete to remove it or the up/down arrows to change its pitch. Drag a lyric word along the bottom strip to retime it (hold Option/Alt to move its whole line). Undo with Cmd/Ctrl+Z; edits save by themselves and the automatic notes can be restored.
+- **Fit song to my range**: one button picks the key and target octave that put the most of the melody inside your range. Key, target octave and speed are remembered per song.
+- **Practice**: A-B loop (buttons, shift-drag on the roll, or `L` to loop the current lyric line), a seek bar, pitch-preserving speed, a guide melody synth, your comfortable range shaded on the roll (notes outside it turn orange), record a take and A/B it against the original vocal.
 
-Keys: space plays and pauses, left and right arrows seek five seconds.
+Swipe sideways on the roll to scroll through the song and pinch to zoom. The original singer's pitch is drawn as a line over the notes.
+
+Keys: space plays and pauses (wherever the focus is), left and right arrows seek five seconds, `E` toggles edit mode, `L` loops the current lyric line, `Esc` clears the loop.
 
 ## How it works
 
 | Step | Tool |
 | --- | --- |
-| Download | `yt-dlp`. Spotify audio is DRM-protected, so a Spotify link is resolved to its title and the audio comes from the top YouTube match. |
+| Download | `yt-dlp` (YouTube links; Spotify is not supported because its audio is DRM-protected) |
 | Stems | `audio-separator`: `htdemucs` for vocals/drums/bass/other, then a karaoke Mel-Roformer model to split lead from backing vocals |
-| Notes | `librosa.pyin` pitch track on the lead vocal, segmented into notes (`singbuddy/analysis.py`) |
-| Lyrics | `mlx-whisper` word timestamps on the lead vocal (Apple Silicon only; elsewhere songs load without lyrics) |
-| Chords | beat-synced chroma matched against major/minor triads |
+| Notes | `librosa.pyin` pitch track on the lead vocal, cut into notes by a Viterbi decoder over semitones (vibrato and slides do not fragment), split at vocal onsets, relative to the recording's own tuning (`barelytone/analysis.py`) |
+| Lyrics | `mlx-whisper` word timestamps on the lead vocal (Apple Silicon only; elsewhere songs load without lyrics); real lyrics from lrclib.net / lyrics.ovh or pasted text replace them, aligned to those words so the timing still comes from the recording (without speech recognition, timings come from line-synced lyrics) |
+| Chords | beat-synced chroma of the instrument stem matched against chord templates, with the bass stem voting for the root and Viterbi smoothing; key by Krumhansl-Schmuckler profiles |
 | Key and speed | Rubber Band via `pedalboard`, rendered on the server per stem and cached in `library/<id>/renders/` |
 
 The frontend in `web/` is plain JavaScript with no build step.
@@ -47,5 +53,6 @@ node --test web/pitch.test.js
 ## Limits
 
 - The first time you use a new key or speed for a song it takes about 15 seconds to render; after that it is cached. Each cached variant is roughly 80 MB.
-- Lyrics and chords are machine transcriptions and will have mistakes. Chords are major/minor triads only.
+- Lyrics and chords are machine transcriptions and will have mistakes. Chords have no slash chords, 9ths or augmented chords. Songs processed by an older version are re-analysed the first time they are opened (about a minute).
+- Looking up lyrics sends the song title (the file name or video title) to lrclib.net and lyrics.ovh. Nothing else leaves your machine.
 - Downloading from YouTube is for personal practice use; check that it is allowed where you are.
