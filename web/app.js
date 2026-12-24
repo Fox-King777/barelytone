@@ -1,10 +1,10 @@
-import { bestShift, detectPitch, hzToMidi, keyName, lyricLines, midiToHz, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
+import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, midiToHz, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
 
 const $ = id => document.getElementById(id);
 const STEMS = ['lead', 'backing', 'drums', 'bass', 'other'];
 const LABELS = { lead: 'Lead vocal', backing: 'Backing vocals', drums: 'Drums', bass: 'Bass', other: 'Instruments', guide: 'Guide melody', take: 'My take' };
 const SUNG_RATE = 40; // sung-pitch samples kept per second of song
-const PPS = 110; // piano roll pixels per second
+let PPS = 110; // piano roll pixels per second (pinch on the roll to zoom)
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const store = (k, fallback) => { try { return localStorage.getItem(k) ?? fallback; } catch { return fallback; } };
@@ -140,7 +140,7 @@ async function loadSong(song) {
   let saved = {}; // key, target octave and speed are remembered per song
   try { saved = JSON.parse(store(`song:${song.id}`, '{}')) || {}; } catch { /* start from defaults */ }
   Object.assign(S, {
-    song, an, pos: 0, loop: null, pendingA: null, lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
+    song, an, pos: 0, loop: null, pendingA: null, sel: null, undo: [], lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
     tune: an.tuning || 0, // semitones the recording sits off concert pitch; notes and your pitch are shown relative to it
     semis: clamp(saved.semis | 0, -12, 12), octave: clamp(saved.octave | 0, -2, 2),
     speed: [...$('speed').options].some(o => +o.value === saved.speed) ? saved.speed : 1,
@@ -316,13 +316,34 @@ $('loopB').onclick = () => {
 };
 $('loopClear').onclick = () => setLoop(null);
 
-document.addEventListener('keydown', e => {
-  if (/INPUT|SELECT|BUTTON|TEXTAREA/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.code === 'Space') { e.preventDefault(); S.playing ? stop() : play(); }
-  if (e.code === 'ArrowLeft') seek(currentPos() - 5);
-  if (e.code === 'ArrowRight') seek(currentPos() + 5);
+document.addEventListener('keydown', ev => {
+  const e = { code: ev.code, repeat: ev.repeat, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey,
+    target: ev.target instanceof Element ? ev.target : document.body, preventDefault: () => ev.preventDefault() };
+  // shortcuts work wherever the focus is, except while typing or in the lyrics dialog
+  if (e.target.matches('input:not([type=range]):not([type=file]), textarea, select') || $('lyricsDialog').open) return;
+  if ((e.metaKey || e.ctrlKey) && e.code === 'KeyZ' && S.edit) { e.preventDefault(); undo(); }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (e.target.matches('button, input')) e.target.blur(); // or the key-up would also press that button
+    if (!e.repeat) S.playing ? stop() : play();
+  }
+  const slider = e.target.matches('input[type=range]'); // sliders use the arrow keys themselves
+  if (e.code === 'ArrowLeft' && !slider) seek(currentPos() - 5);
+  if (e.code === 'ArrowRight' && !slider) seek(currentPos() + 5);
   if (e.code === 'KeyL' && S.an) loopLine();
+  if (e.code === 'KeyE' && S.an) setEdit(!S.edit);
   if (e.code === 'Escape' && S.an) setLoop(null);
+  if (S.edit && S.sel && !slider) {
+    if (e.code === 'Delete' || e.code === 'Backspace') { e.preventDefault(); deleteNote(); }
+    if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+      e.preventDefault();
+      pushUndo();
+      S.sel.midi = clamp(S.sel.midi + (e.code === 'ArrowUp' ? 1 : -1), 0, 127);
+      beep(S.sel.midi);
+      afterEdit();
+    }
+  }
 });
 
 // ---------- range + latency settings ----------
@@ -487,6 +508,20 @@ const g = cv.getContext('2d');
 const GUT = 46, TOP = 26, BOT = 32;
 const playX = () => GUT + (cv.clientWidth - GUT) * 0.3;
 
+// Where things sit on the roll for a given playhead position: time <-> x, pitch <-> y.
+function geom(pos) {
+  const W = cv.clientWidth, H = cv.clientHeight, px = playX(), sh = shift(), [rlo, rhi] = S.range;
+  const pad = S.edit ? 5 : 2; // edit mode leaves room to drag notes past the current extremes
+  const lo = Math.min(S.minMidi + sh, rlo) - pad, hi = Math.max(S.maxMidi + sh, rhi) + pad;
+  const rh = (H - TOP - BOT) / (hi - lo + 1);
+  return {
+    W, H, px, sh, lo, hi, rh, rlo, rhi,
+    X: t => px + (t - pos) * PPS, T: x => pos + (x - px) / PPS,
+    Y: m => TOP + (hi - m) * rh, // top edge of a pitch row; fractional pitches land in between
+    M: y => hi - Math.floor((y - TOP) / rh),
+    tMin: pos - (px - GUT) / PPS, tMax: pos + (W - px) / PPS,
+  };
+}
 
 function draw(pos, sungMidi) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
@@ -504,12 +539,7 @@ function draw(pos, sungMidi) {
     return;
   }
 
-  const px = playX(), sh = shift(), [rlo, rhi] = S.range;
-  const X = t => px + (t - pos) * PPS;
-  const tMin = pos - (px - GUT) / PPS, tMax = pos + (W - px) / PPS;
-  const lo = Math.min(S.minMidi + sh, rlo) - 2, hi = Math.max(S.maxMidi + sh, rhi) + 2;
-  const rh = (H - TOP - BOT) / (hi - lo + 1);
-  const Y = m => TOP + (hi - m) * rh; // top edge of a pitch row; fractional pitches land in between
+  const { px, sh, lo, hi, rh, rlo, rhi, X, Y, tMin, tMax } = geom(pos);
   const isBlack = m => [1, 3, 6, 8, 10].includes(((m % 12) + 12) % 12);
 
   // pitch rows; the comfortable range is the lit band
@@ -526,31 +556,45 @@ function draw(pos, sungMidi) {
   if (S.loop) { g.fillStyle = '#ffd16622'; g.fillRect(X(S.loop[0]), 0, (S.loop[1] - S.loop[0]) * PPS, H); }
   for (const t of S.loop ?? (S.pendingA != null ? [S.pendingA] : [])) { g.fillStyle = '#ffd166'; g.fillRect(X(t), 0, 1.5, H); }
 
-  // original singer's pitch curve (shows slides and vibrato behind the note blocks)
-  g.strokeStyle = '#ffffff38';
-  g.lineWidth = 1.5;
-  g.beginPath();
-  let pen = false;
-  for (let i = Math.max(0, Math.floor(tMin / S.an.hop)); i < Math.min(S.an.f0.length, tMax / S.an.hop); i++) {
-    const v = S.an.f0[i];
-    if (v == null) { pen = false; continue; }
-    const x = X(i * S.an.hop), y = Y(v + sh - 0.5);
-    pen ? g.lineTo(x, y) : g.moveTo(x, y);
-    pen = true;
-  }
-  g.stroke();
-
-  // target notes, each labelled with its scientific pitch name
-  g.font = `600 ${clamp(rh - 1, 8, 12)}px system-ui`;
+  // target notes
+  const blocks = new Path2D(), shown = [];
   for (const n of S.an.notes) {
     if (n.t + n.d < tMin || n.t > tMax) continue;
     const m = n.midi + sh, x = X(n.t), w = Math.max(2, n.d * PPS - 1), active = pos >= n.t && pos < n.t + n.d;
     const inRange = m >= rlo && m <= rhi;
     g.fillStyle = inRange ? (active ? '#9cc8ff' : '#4f9cff') : (active ? '#ffc09c' : '#ff8a4f');
     g.fillRect(x, Y(m) + 1, w, rh - 2);
-    const label = noteName(m, S.flats);
-    if (w > g.measureText(label).width + 6 && rh >= 9) { g.fillStyle = '#08101c'; g.fillText(label, x + 3, Y(m) + rh / 2 + 0.5); }
-    else if (w > 10) { g.fillStyle = '#c9d4ea'; g.fillText(label, x, Y(m) - 6); }
+    blocks.rect(x, Y(m) + 1, w, rh - 2);
+    shown.push([n, m, x, w]);
+    if (n === S.sel) { g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.strokeRect(x - 1, Y(m), w + 2, rh); }
+  }
+
+  // the original singer's pitch curve, on top: bright on the background, dark where it crosses a note block
+  const curve = new Path2D();
+  let pen = false;
+  for (let i = Math.max(0, Math.floor(tMin / S.an.hop)); i < Math.min(S.an.f0.length, tMax / S.an.hop); i++) {
+    const v = S.an.f0[i];
+    if (v == null) { pen = false; continue; }
+    const x = X(i * S.an.hop), y = Y(v + sh - 0.5);
+    pen ? curve.lineTo(x, y) : curve.moveTo(x, y);
+    pen = true;
+  }
+  g.lineWidth = 2;
+  g.lineJoin = 'round';
+  g.strokeStyle = '#ffd9f0';
+  g.stroke(curve);
+  g.save();
+  g.clip(blocks);
+  g.strokeStyle = '#3a0d5c';
+  g.stroke(curve);
+  g.restore();
+
+  // each note's scientific pitch name, above its block so the pitch curve inside stays readable
+  g.font = `600 ${clamp(rh - 1, 9, 12)}px system-ui`;
+  for (const [, m, x, w] of shown) {
+    if (w <= 10) continue;
+    g.fillStyle = '#e3e9f7';
+    g.fillText(noteName(m, S.flats), x, Y(m) - 6);
   }
 
   // what you sang: green when it matches the target note (same octave), yellow otherwise
@@ -576,6 +620,7 @@ function draw(pos, sungMidi) {
     g.fillText(transposeChord(c.label, S.semis, S.flats), X(c.t) + 5, TOP / 2 + 1);
   }
   let lastEnd = -Infinity;
+  S.wordRects = []; // where each word was drawn, for dragging it in edit mode
   for (const w of S.an.words) {
     if (w.t < tMin - 3 || w.t > tMax) continue;
     const now = pos >= w.t && pos < w.t + w.d;
@@ -584,6 +629,8 @@ function draw(pos, sungMidi) {
     g.fillStyle = now ? '#ffd166' : '#d5d9e3';
     g.fillText(w.w, x, H - BOT / 2);
     lastEnd = x + g.measureText(w.w).width;
+    S.wordRects.push({ w, x, width: lastEnd - x });
+    if (S.edit) { g.fillStyle = '#ffd166'; g.fillRect(X(w.t), H - BOT, 1.5, 6); } // its exact start time
   }
 
   // pitch labels gutter
@@ -609,16 +656,183 @@ function draw(pos, sungMidi) {
   }
 }
 
-let dragT = null;
+// ---------- scrolling and zooming the roll ----------
+cv.addEventListener('wheel', e => {
+  if (!S.an) return;
+  if (e.ctrlKey) { // trackpad pinch (or ctrl + wheel): zoom the time axis
+    e.preventDefault();
+    PPS = clamp(PPS * Math.exp(-e.deltaY * 0.01), 30, 600);
+    return;
+  }
+  const main = document.querySelector('main');
+  const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+  // a vertical swipe scrolls the page when the page has somewhere to go, otherwise it scrolls the song too
+  if (!sideways && !e.shiftKey && main.scrollHeight > main.clientHeight + 1) return;
+  e.preventDefault();
+  if (S.recording) return;
+  if (S.playing) { stop(); S.scrubResume = true; } // audio pauses while you scroll and picks up where you stop
+  S.pos = clamp(S.pos + (sideways ? e.deltaX : e.deltaY) / PPS, 0, S.an.duration);
+  clearTimeout(S.scrubTimer);
+  S.scrubTimer = setTimeout(() => { if (S.scrubResume) { S.scrubResume = false; play(); } }, 250);
+}, { passive: false });
+
+// ---------- edit mode: correct notes and lyric timing by hand ----------
+function setEdit(on) {
+  S.edit = on;
+  S.sel = null;
+  $('edit').setAttribute('aria-pressed', on);
+  $('editBar').hidden = !on;
+  cv.style.cursor = on ? 'default' : '';
+}
+$('edit').onclick = () => { if (S.an) setEdit(!S.edit); };
+
+function pushUndo() {
+  S.an.auto_notes ??= structuredClone(S.an.notes); // the server keeps the same copy for "Reset notes"
+  S.undo.push(JSON.stringify({ notes: S.an.notes, words: S.an.words }));
+  if (S.undo.length > 100) S.undo.shift();
+}
+
+function undo() {
+  const last = S.undo.pop();
+  if (!last) return status('Nothing to undo');
+  Object.assign(S.an, JSON.parse(last));
+  S.sel = null;
+  afterEdit();
+}
+$('undo').onclick = undo;
+
+function afterEdit() {
+  const an = S.an, id = S.song.id, r3 = v => Math.round(v * 1000) / 1000;
+  for (const x of [...an.notes, ...an.words]) { x.t = r3(x.t); x.d = r3(x.d); }
+  const midis = an.notes.map(n => n.midi);
+  Object.assign(S, {
+    minMidi: midis.length ? Math.min(...midis) : 48, maxMidi: midis.length ? Math.max(...midis) : 72,
+    lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
+  });
+  clearTimeout(S.saveTimer);
+  S.saveTimer = setTimeout(async () => {
+    const r = await fetch(`/api/songs/${id}/edits`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes: an.notes, words: an.words }),
+    }).catch(() => null);
+    status(r?.ok ? '' : 'Could not save your edits — is the app still running?');
+  }, 500);
+}
+
+function deleteNote() {
+  if (!S.sel) return status('Click a note first to select it');
+  pushUndo();
+  S.an.notes = S.an.notes.filter(n => n !== S.sel);
+  S.sel = null;
+  afterEdit();
+}
+$('delNote').onclick = deleteNote;
+
+$('resetNotes').onclick = () => {
+  if (!S.an.auto_notes) return status('The notes are already the automatic ones');
+  if (!confirm('Throw away your note corrections and go back to the automatic notes? (Undo brings them back.)')) return;
+  pushUndo();
+  S.an.notes = structuredClone(S.an.auto_notes);
+  S.sel = null;
+  afterEdit();
+};
+
+// a short tone, so you hear the pitch of the note you are editing
+function beep(midi) {
+  ctx.resume();
+  const osc = new OscillatorNode(ctx, { type: 'triangle', frequency: midiToHz(midi + shift() + S.tune) });
+  const env = new GainNode(ctx, { gain: 0.2 });
+  osc.connect(env).connect(ctx.destination);
+  env.gain.setTargetAtTime(0, ctx.currentTime + 0.15, 0.04);
+  osc.start();
+  osc.stop(ctx.currentTime + 0.4);
+}
+
+const EDGE = 6; // px from a note's end that grabs the end instead of the whole note
+function hit(e, G) {
+  const x = e.offsetX, y = e.offsetY;
+  if (y >= G.H - BOT) {
+    const r = (S.wordRects ?? []).findLast(r => x >= r.x - 3 && x <= r.x + r.width + 3);
+    return r ? { kind: 'word', w: r.w } : { kind: 'none' };
+  }
+  if (y < TOP || x < GUT) return { kind: 'none' };
+  const midi = G.M(y) - G.sh;
+  const n = S.an.notes.find(n => n.midi === midi && x >= G.X(n.t) - 2 && x <= G.X(n.t + n.d) + 2);
+  if (!n) return { kind: 'draw', t: G.T(x), midi };
+  const wide = n.d * PPS > 3 * EDGE;
+  return { kind: wide && x - G.X(n.t) < EDGE ? 'left' : wide && G.X(n.t + n.d) - x < EDGE ? 'right' : 'move', n };
+}
+
+let drag = null;
 const rollTime = e => currentPos() + (e.offsetX - playX()) / PPS;
-cv.addEventListener('pointerdown', e => { if (S.an) dragT = rollTime(e); });
-cv.addEventListener('pointerup', e => {
-  if (dragT == null) return;
-  const a = dragT, b = rollTime(e);
-  dragT = null;
-  if (e.shiftKey && Math.abs(b - a) > 0.2) setLoop([clamp(Math.min(a, b), 0, S.an.duration), clamp(Math.max(a, b), 0, S.an.duration)]);
-  else seek(a);
+cv.addEventListener('pointerdown', e => {
+  if (!S.an || e.button) return;
+  try { cv.setPointerCapture(e.pointerId); } catch { /* not a live pointer: the drag still works inside the roll */ }
+  const h = S.edit && !e.shiftKey ? hit(e, geom(currentPos())) : { kind: 'none' };
+  drag = { ...h, x0: e.offsetX, y0: e.offsetY, t0: rollTime(e), moved: false, whole: e.altKey };
 });
+
+cv.addEventListener('pointermove', e => {
+  if (!S.an) return;
+  if (!drag) { // show what a drag would grab
+    if (S.edit) cv.style.cursor = { left: 'ew-resize', right: 'ew-resize', move: 'grab', word: 'ew-resize', draw: 'crosshair' }[hit(e, geom(currentPos())).kind] ?? 'default';
+    return;
+  }
+  if (drag.kind === 'none') return;
+  const dx = e.offsetX - drag.x0, dy = e.offsetY - drag.y0, dur = S.an.duration;
+  if (!drag.moved) {
+    if (Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    if (S.playing) stop(); // the roll must hold still while something is dragged
+    pushUndo();
+    if (drag.kind === 'draw') {
+      drag.n = { t: drag.t, d: 0.05, midi: drag.midi };
+      S.an.notes.push(drag.n);
+      beep(drag.midi);
+    }
+    if (drag.n) { S.sel = drag.n; drag.o = { ...drag.n }; }
+    if (drag.kind === 'word') {
+      const words = S.an.words, line = S.lines.find(l => l.words.includes(drag.w));
+      drag.group = drag.whole ? line.words : [drag.w]; // Option/Alt-drag moves the whole line
+      drag.o = drag.group.map(w => w.t);
+      const i0 = words.indexOf(drag.group[0]), i1 = words.indexOf(drag.group.at(-1));
+      drag.min = (i0 ? words[i0 - 1].t + 0.02 : 0) - drag.o[0]; // words keep their order
+      drag.max = (words[i1 + 1] ? words[i1 + 1].t - 0.02 : dur) - drag.o.at(-1);
+    }
+  }
+  const dt = dx / PPS, n = drag.n, o = drag.o;
+  if (drag.kind === 'move') {
+    n.t = clamp(o.t + dt, 0, dur - o.d);
+    const midi = clamp(o.midi + Math.round(-dy / geom(S.pos).rh), 0, 127);
+    if (midi !== n.midi) { n.midi = midi; beep(midi); }
+  } else if (drag.kind === 'left') {
+    n.t = clamp(o.t + dt, 0, o.t + o.d - 0.05);
+    n.d = o.t + o.d - n.t;
+  } else if (drag.kind === 'right') {
+    n.d = clamp(o.d + dt, 0.05, dur - o.t);
+  } else if (drag.kind === 'draw') {
+    const end = clamp(drag.t + dt, 0, dur);
+    n.t = Math.min(drag.t, end);
+    n.d = Math.max(0.05, Math.abs(end - drag.t));
+  } else if (drag.kind === 'word') {
+    const s = clamp(dt, Math.min(drag.min, 0), Math.max(drag.max, 0));
+    drag.group.forEach((w, i) => { w.t = o[i] + s; });
+  }
+});
+
+cv.addEventListener('pointerup', e => {
+  const d = drag;
+  drag = null;
+  if (!d) return;
+  if (d.moved) { // an edit was dragged
+    if (d.n) S.an.notes = fitNote(S.an.notes, d.n);
+    return afterEdit();
+  }
+  const a = d.t0, b = rollTime(e);
+  if (e.shiftKey && Math.abs(b - a) > 0.2) setLoop([clamp(Math.min(a, b), 0, S.an.duration), clamp(Math.max(a, b), 0, S.an.duration)]);
+  else if (d.n) { S.sel = d.n; beep(d.n.midi); } // a click on a note selects it
+  else if (d.kind !== 'word') { S.sel = null; seek(a); }
+});
+cv.addEventListener('pointercancel', () => { drag = null; });
 
 // The line being sung, large above the roll, with the next one underneath.
 function showLyrics(pos) {

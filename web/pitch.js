@@ -45,6 +45,20 @@ export function lyricLines(words, gap = 0.8, max = 10) {
   return lines;
 }
 
+// After a note was moved, resized or drawn by hand: it wins, and the notes it now overlaps are
+// trimmed to make room (or dropped when less than minDur would be left). Returns notes sorted by time.
+export function fitNote(notes, edited, minDur = 0.05) {
+  const a = edited.t, b = edited.t + edited.d, out = [edited];
+  for (const n of notes) {
+    if (n === edited) continue;
+    const s = n.t, e = n.t + n.d;
+    if (e <= a || s >= b) out.push(n);
+    else if (s < a) { if (a - s >= minDur) out.push({ ...n, d: a - s }); }
+    else if (e - b >= minDur) out.push({ ...n, t: b, d: e - b });
+  }
+  return out.sort((x, y) => x.t - y.t);
+}
+
 // Semitone shift (-12..12) that puts the most singing time inside [lo, hi]; the smallest shift wins ties.
 export function bestShift(notes, lo, hi) {
   const outside = s => notes.reduce((sum, n) => sum + (n.midi + s < lo || n.midi + s > hi ? n.d : 0), 0);

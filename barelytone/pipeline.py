@@ -237,23 +237,42 @@ def _lyrics(d: Path, heard: list, duration: float) -> dict:
     return {"words": words, "heard": heard, "lyrics": info}
 
 
+def save_edits(d: Path, notes: list | None, words: list | None):
+    """Store hand-corrected guide notes and/or lyric timings. The automatic notes are kept
+    beside them (auto_notes) so the corrections can be thrown away again."""
+    p = d / "analysis.json"
+    analysis = json.loads(p.read_text())
+    if notes is not None:
+        analysis.setdefault("auto_notes", analysis["notes"])
+        analysis["notes"] = sorted(notes, key=lambda n: n["t"])
+    if words is not None:
+        analysis.setdefault("heard", analysis["words"])
+        analysis["words"] = sorted(words, key=lambda w: w["t"])
+    _write_json(p, analysis)
+
+
 def _write_json(p: Path, data):
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(data))
     tmp.replace(p)
+
+
 def upgrade(d: Path):
     """Bring a song analysed by an older version up to date (re-runs only what changed)."""
     p = d / "analysis.json"
     analysis = json.loads(p.read_text())
     if analysis.get("v", 1) < 2:  # v2: richer chords, song key
         analysis["chords"], analysis["key"] = detect_chords(d / "stems")
-    if analysis.get("v", 1) < 3:  # v3: Viterbi note segmentation
+    if analysis.get("v", 1) < 3:  # v3: Viterbi note segmentation, lyrics looked up online
         import librosa
 
-        analysis.update(transcribe_notes(librosa.load(d / "stems" / "lead.flac", sr=SR)[0]))
+        fresh = transcribe_notes(librosa.load(d / "stems" / "lead.flac", sr=SR)[0])
+        if "auto_notes" in analysis:  # the notes were corrected by hand: keep those
+            analysis["auto_notes"] = fresh.pop("notes")
+        analysis.update(fresh)
         analysis["heard"] = analysis["words"]
     if analysis.get("v", 1) < 4 and analysis.get("lyrics", {}).get("source", "heard") == "heard":
-        # v4: lyrics from the web come first; only a failed lookup keeps the transcription
+        # v4: web lyrics come first (two services, low bar); only a failed lookup keeps the transcription
         analysis.update(_lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"]))
     if analysis.get("v", 1) < VERSION:
         analysis["v"] = VERSION

@@ -12,7 +12,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import pipeline
 
@@ -115,7 +115,8 @@ def analysis(sid: str):
         raise HTTPException(409, "Song is not processed yet")
     with upgrade_lock:
         pipeline.upgrade(d)
-    return FileResponse(d / "analysis.json", media_type="application/json")
+    # no-cache: lyrics and hand edits change this file, and a stale copy would bring the old ones back
+    return FileResponse(d / "analysis.json", media_type="application/json", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/lyrics")
@@ -141,6 +142,38 @@ def set_lyrics(sid: str, body: LyricsText):
         except ValueError as e:
             raise HTTPException(400, str(e))
     return {"words": a["words"], "lyrics": a["lyrics"]}
+
+
+class Note(BaseModel):
+    t: float = Field(ge=0)
+    d: float = Field(gt=0)
+    midi: int = Field(ge=0, le=127)
+
+
+class Word(BaseModel):
+    t: float = Field(ge=0)
+    d: float = Field(ge=0)
+    w: str = Field(min_length=1, max_length=100)
+    nl: bool | None = None
+
+
+class Edits(BaseModel):
+    notes: list[Note] | None = Field(None, max_length=20000)
+    words: list[Word] | None = Field(None, max_length=20000)
+
+
+@app.put("/api/songs/{sid}/edits")
+def save_edits(sid: str, body: Edits):
+    d = song_dir(sid)
+    if not (d / "analysis.json").exists():
+        raise HTTPException(409, "Song is not processed yet")
+    with upgrade_lock:
+        pipeline.save_edits(
+            d,
+            None if body.notes is None else [n.model_dump() for n in body.notes],
+            None if body.words is None else [w.model_dump(exclude_none=True) for w in body.words],
+        )
+    return {"ok": True}
 
 
 @app.get("/api/songs/{sid}/stems/{stem}")

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bestShift, detectPitch, hzToMidi, keyName, lyricLines, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
+import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
 
 // A voice-like tone: fundamental plus stronger harmonics, the case that causes octave errors.
 function tone(hz, sr = 48000, n = 2048) {
@@ -63,6 +63,16 @@ test('lyrics are grouped into lines at pauses and sentence starts', () => {
   // real lyrics: only their own line breaks count, whatever the pauses and capitals say
   const real = words.map((w, i) => ({ ...w, ...(i % 6 === 0 ? { nl: true } : {}) }));
   assert.deepEqual(lyricLines(real).map(l => l.words.length), [6, 6, 5]);
+});
+
+test('an edited note trims the notes it overlaps', () => {
+  const n = (t, d, midi) => ({ t, d, midi });
+  const before = n(0, 1, 60), inside = n(1.2, 0.2, 62), after = n(1.4, 1, 64), far = n(3, 1, 65);
+  const edited = n(0.6, 1, 61); // covers 0.6-1.6
+  const out = fitNote([before, inside, after, far, edited], edited);
+  assert.deepEqual(out.map(x => [x.t, +x.d.toFixed(2), x.midi]), [[0, 0.6, 60], [0.6, 1, 61], [1.6, 0.8, 64], [3, 1, 65]]);
+  assert.equal(out[1], edited); // the edited note keeps its identity (it stays selected)
+  assert.equal(fitNote([n(0.58, 1.2, 60), edited], edited).length, 1); // a 20 ms stub is dropped
 });
 
 test('bestShift finds the smallest transposition into a range', () => {

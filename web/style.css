@@ -55,7 +55,7 @@ output { color: var(--text); min-width: 2ch; text-align: center; font-variant-nu
 #lo, #hi { width: 4.5ch; text-align: center; }
 #latency { width: 7ch; }
 
-canvas { flex: 1 0 280px; width: 100%; border: 1px solid var(--line); border-radius: 8px; cursor: crosshair; }
+canvas { touch-action: none; flex: 1 0 280px; width: 100%; border: 1px solid var(--line); border-radius: 8px; cursor: crosshair; }
 
 #mixer { display: flex; flex-wrap: wrap; gap: 8px; }
 .ch { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; grid-template-columns: auto auto 1fr; gap: 6px; align-items: center; width: 190px; }
