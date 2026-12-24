@@ -10,9 +10,9 @@
   <aside>
     <h1>Barelytone</h1>
     <form id="add">
-      <label>Audio file <input type="file" id="file" accept="audio/*,.mp3,.wav,.flac,.m4a"></label>
-      <label>or a YouTube link <input type="url" id="url" placeholder="https://…"></label>
-      <button>Add song</button>
+      <label>Add a song: choose an audio file, or drop one anywhere <input type="file" id="file" accept="audio/*,.mp3,.wav,.flac,.m4a"></label>
+      <label>or paste a YouTube link <input type="url" id="url" placeholder="https://…"></label>
+      <button>Add link</button>
     </form>
     <ul id="songs"></ul>
   </aside>
@@ -26,12 +26,13 @@
     <div class="bar">
       <button id="play" title="Space">Play</button>
       <span id="time">0:00 / 0:00</span>
-      <span class="group">Key
+      <span class="group" title="Shifts the whole song. A new key takes about 15 seconds to prepare the first time.">Key
         <button data-key="-12" aria-label="Key down an octave">−8va</button>
         <button data-key="-1" aria-label="Key down a semitone">−1</button>
         <output id="key">0</output>
         <button data-key="1" aria-label="Key up a semitone">+1</button>
         <button data-key="12" aria-label="Key up an octave">+8va</button>
+        <output id="keyname"></output>
       </span>
       <span class="group" title="Moves only the target notes and guide melody, e.g. to sing a song an octave below the original singer">Target octave
         <button data-oct="-1" aria-label="Target notes down an octave">−</button>
@@ -48,7 +49,8 @@
       <span class="group">Loop
         <button id="loopA">Set A</button>
         <button id="loopB">Set B</button>
-        <button id="loopClear">Clear</button>
+        <button id="loopLine" title="Loop the lyric line shown above the roll (L)">This line</button>
+        <button id="loopClear" title="Esc">Clear</button>
       </span>
     </div>
 
@@ -61,15 +63,21 @@
         <input id="lo" size="3" aria-label="Lowest comfortable note"> –
         <input id="hi" size="3" aria-label="Highest comfortable note">
       </label>
+      <button id="fit" title="Pick the key and target octave that put the most of this song inside your range">Fit song to my range</button>
       <label class="group" title="Delay between the sound leaving the app and your voice coming back in. Raise it (about 150–250 for Bluetooth headphones) if your pitch line trails the notes.">Mic latency
         <input id="latency" type="number" min="0" max="500" step="10"> ms
       </label>
-      <span class="hint">Click the roll to seek · Shift-drag to loop a section · use headphones with the mic</span>
+    </div>
+
+    <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position in the song">
+    <div id="lyrics"><p id="line"></p><p id="nextLine"></p></div>
+
     </div>
 
     <canvas id="roll" aria-label="Piano roll: target vocal notes, lyrics, chords and your sung pitch"></canvas>
 
     <div id="mixer"></div>
+    <p class="hint">Space play/pause · ←/→ skip 5 s · click the roll to jump there · Shift-drag the roll to loop a section · L loops the current line · Esc clears the loop · wear headphones when the mic is on</p>
   </main>
 
   <script type="module" src="app.js"></script>

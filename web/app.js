@@ -1,4 +1,4 @@
-import { detectPitch, hzToMidi, midiToHz, noteName, parseNote, transposeChord } from './pitch.js';
+import { bestShift, detectPitch, hzToMidi, keyName, lyricLines, midiToHz, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
 
 const $ = id => document.getElementById(id);
 const STEMS = ['lead', 'backing', 'drums', 'bass', 'other'];
@@ -86,33 +86,63 @@ async function refresh() {
   }));
   // the open song lives in the URL, so a reload (or bookmark) comes back to it
   const linked = !S.song && songs.find(s => s.status === 'ready' && s.id === location.hash.slice(1));
-  if (linked) loadSong(linked);
+  // a song added in this session opens by itself once it is processed
+  const added = songs.find(s => s.id === S.autoOpen);
+  if (added?.status === 'error') S.autoOpen = null;
+  const open = added?.status === 'ready' && !S.playing ? added : linked;
+  if (open) { S.autoOpen = null; loadSong(open); }
   clearTimeout(pollTimer);
   if (songs.some(s => s.status === 'processing')) pollTimer = setTimeout(refresh, 2000);
 }
 
-$('add').addEventListener('submit', async e => {
-  e.preventDefault();
-  const body = new FormData();
-  if ($('file').files[0]) body.append('file', $('file').files[0]);
-  else if ($('url').value.trim()) body.append('url', $('url').value.trim());
-  else return;
-  const r = await fetch('/api/songs', { method: 'POST', body });
-  if (!r.ok) status((await r.json()).detail ?? 'Could not add the song');
-  e.target.reset();
-  refresh();
-});
-
 const status = msg => { $('status').textContent = msg; };
+
+async function addSong(field, value) {
+  const body = new FormData();
+  body.append(field, value);
+  status('Adding…');
+  const r = await fetch('/api/songs', { method: 'POST', body });
+  const meta = await r.json().catch(() => ({}));
+  $('add').reset();
+  if (!r.ok) return status(typeof meta.detail === 'string' ? meta.detail : 'Could not add the song');
+  status(meta.status === 'ready' ? '' : 'Processing — a new song takes about five minutes; it opens by itself when ready');
+  S.autoOpen = meta.id;
+  refresh();
+}
+
+$('add').addEventListener('submit', e => {
+  e.preventDefault();
+  if ($('file').files[0]) addSong('file', $('file').files[0]);
+  else if ($('url').value.trim()) addSong('url', $('url').value.trim());
+});
+$('file').onchange = () => { if ($('file').files[0]) addSong('file', $('file').files[0]); };
+
+// drop an audio file anywhere on the page
+const hasFile = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
+document.addEventListener('dragover', e => { if (hasFile(e)) { e.preventDefault(); document.body.classList.add('dropping'); } });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('dropping'); });
+document.addEventListener('drop', e => {
+  if (!hasFile(e)) return;
+  e.preventDefault();
+  document.body.classList.remove('dropping');
+  if (e.dataTransfer.files[0]) addSong('file', e.dataTransfer.files[0]);
+});
 
 async function loadSong(song) {
   stop();
   ctx.resume();
   status('Loading…');
-  const an = await (await fetch(`/api/songs/${song.id}/analysis`)).json();
+  const slow = setTimeout(() => status('Updating this song to the latest analysis — about a minute, only this once…'), 3000);
+  const r = await fetch(`/api/songs/${song.id}/analysis`).finally(() => clearTimeout(slow));
+  if (!r.ok) return status('Could not open this song');
+  const an = await r.json();
   const midis = an.notes.map(n => n.midi);
+  let saved = {}; // key, target octave and speed are remembered per song
+  try { saved = JSON.parse(store(`song:${song.id}`, '{}')) || {}; } catch { /* start from defaults */ }
   Object.assign(S, {
-    song, an, pos: 0, loop: null, pendingA: null, semis: 0, octave: 0, speed: 1,
+    song, an, pos: 0, loop: null, pendingA: null, lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
+    semis: clamp(saved.semis | 0, -12, 12), octave: clamp(saved.octave | 0, -2, 2),
+    speed: [...$('speed').options].some(o => +o.value === saved.speed) ? saved.speed : 1,
     minMidi: midis.length ? Math.min(...midis) : 48, maxMidi: midis.length ? Math.max(...midis) : 72,
     sung: new Float32Array(Math.ceil(an.duration * SUNG_RATE) + 1).fill(NaN),
   });
@@ -120,9 +150,11 @@ async function loadSong(song) {
   STEMS.forEach(stem => { ch[stem].buffer = null; }); // never play the previous song under the new notes
   $('title').textContent = song.title;
   history.replaceState(null, '', `#${song.id}`);
-  $('speed').value = '1';
+  $('speed').value = String(S.speed);
+  $('seek').max = an.duration;
   showKey();
   refresh();
+  S.note = null;
   await loadStems();
 }
 
@@ -143,7 +175,8 @@ async function loadStems() {
     }));
     if (S.loadKey !== key) return; // a newer key/speed/song was requested meanwhile
     STEMS.forEach((stem, i) => { ch[stem].buffer = buffers[i]; });
-    status('');
+    status(S.note ?? '');
+    S.note = null;
     if (resume) play();
   } catch (err) {
     if (S.loadKey === key) status(`Could not load stems (${err.message})`);
@@ -220,27 +253,58 @@ function noteAt(t) {
 function showKey() {
   $('key').textContent = (S.semis > 0 ? '+' : '') + S.semis;
   $('oct').textContent = (S.octave > 0 ? '+' : '') + S.octave;
+  S.flats = useFlats(S.an?.key, S.semis);
+  $('keyname').textContent = S.an?.key ? keyName(S.an.key, S.semis) : '';
+  for (const [id, i] of [['lo', 0], ['hi', 1]]) $(id).value = noteName(S.range[i], S.flats);
 }
 
-$('play').onclick = () => (S.playing ? stop() : play());
-document.querySelectorAll('[data-key]').forEach(b => b.onclick = () => {
+function setKey(semis, octave) {
   if (!S.an) return;
-  const semis = clamp(S.semis + +b.dataset.key, -12, 12);
-  if (semis === S.semis) return;
-  S.semis = semis;
+  semis = clamp(semis, -12, 12);
+  const changed = semis !== S.semis;
+  Object.assign(S, { semis, octave: clamp(octave, -2, 2) });
   showKey();
-  reloadStemsSoon();
-});
-document.querySelectorAll('[data-oct]').forEach(b => b.onclick = () => {
-  S.octave = clamp(S.octave + +b.dataset.oct, -2, 2);
-  showKey();
-});
+  saveSong();
+  if (changed) reloadStemsSoon();
+}
+
+const saveSong = () => save(`song:${S.song.id}`, JSON.stringify({ semis: S.semis, octave: S.octave, speed: S.speed }));
+
+$('play').onclick = () => (S.playing ? stop() : play());
+document.querySelectorAll('[data-key]').forEach(b => b.onclick = () => setKey(S.semis + +b.dataset.key, S.octave));
+document.querySelectorAll('[data-oct]').forEach(b => b.onclick = () => setKey(S.semis, S.octave + +b.dataset.oct));
+$('fit').onclick = () => {
+  if (!S.an?.notes.length) return;
+  const { shift, outside } = bestShift(S.an.notes, ...S.range);
+  // an octave of the shift costs nothing (the notes just move); only the remainder re-keys the audio
+  const semis = ((shift + 6) % 12 + 12) % 12 - 6;
+  const rekey = semis !== S.semis;
+  setKey(semis, (shift - semis) / 12);
+  const total = S.an.notes.reduce((sum, n) => sum + n.d, 0);
+  const range = `${noteName(S.range[0], S.flats)}–${noteName(S.range[1], S.flats)}`;
+  S.note = outside > 0
+    ? `Closest fit to ${range}: ${Math.round(100 * outside / total)}% of the singing is still outside it`
+    : shift ? `Moved the melody ${shift > 0 ? 'up' : 'down'} ${Math.abs(shift)} semitones to fit ${range}` : `Already fits ${range}`;
+  if (!rekey) { status(S.note); S.note = null; } // otherwise shown once the new key has loaded
+};
+window.addEventListener('hashchange', () => { if (location.hash.slice(1) !== S.song?.id) location.reload(); });
 $('speed').onchange = e => {
   if (!S.an) return;
   S.speed = +e.target.value;
+  saveSong();
   dropTake(); // a take is recorded against one tempo
   reloadStemsSoon();
 };
+$('seek').oninput = e => seek(+e.target.value);
+$('seek').onchange = e => e.target.blur(); // hand the arrow keys and space back to the shortcuts
+
+function loopLine() {
+  const line = S.shownLine;
+  if (!line) return status('No lyric line here to loop');
+  setLoop([Math.max(0, line.t - 0.4), Math.min(S.an.duration, line.end + 0.4)]);
+  seek(S.loop[0]);
+}
+$('loopLine').onclick = loopLine;
 $('loopA').onclick = () => { if (S.an) S.pendingA = currentPos(); };
 $('loopB').onclick = () => {
   const b = currentPos();
@@ -250,10 +314,12 @@ $('loopB').onclick = () => {
 $('loopClear').onclick = () => setLoop(null);
 
 document.addEventListener('keydown', e => {
-  if (/INPUT|SELECT|BUTTON|TEXTAREA/.test(e.target.tagName)) return;
+  if (/INPUT|SELECT|BUTTON|TEXTAREA/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.code === 'Space') { e.preventDefault(); S.playing ? stop() : play(); }
   if (e.code === 'ArrowLeft') seek(currentPos() - 5);
   if (e.code === 'ArrowRight') seek(currentPos() + 5);
+  if (e.code === 'KeyL' && S.an) loopLine();
+  if (e.code === 'Escape' && S.an) setLoop(null);
 });
 
 // ---------- range + latency settings ----------
@@ -263,10 +329,10 @@ for (const [id, i] of [['lo', 0], ['hi', 1]]) {
     const m = parseNote(e.target.value);
     const ok = m != null && (i ? m > S.range[0] : m < S.range[1]);
     e.target.setAttribute('aria-invalid', !ok);
-    if (!ok) return;
+    if (!ok) return status('Type a note name with its octave, like F2 or Bb3');
     S.range[i] = m;
-    e.target.value = noteName(m);
-    save(id, e.target.value);
+    e.target.value = noteName(m, S.flats);
+    save(id, noteName(m));
   };
 }
 $('latency').value = store('latency', '60');
@@ -359,6 +425,7 @@ const g = cv.getContext('2d');
 const GUT = 46, TOP = 26, BOT = 32;
 const playX = () => GUT + (cv.clientWidth - GUT) * 0.3;
 
+
 function draw(pos, sungMidi) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
@@ -366,7 +433,14 @@ function draw(pos, sungMidi) {
   g.fillStyle = '#12141a';
   g.fillRect(0, 0, W, H);
   g.textBaseline = 'middle';
-  if (!S.an) return;
+  if (!S.an) {
+    g.fillStyle = '#9aa1b2';
+    g.font = '16px system-ui';
+    g.textAlign = 'center';
+    g.fillText(S.song ? 'Loading…' : 'Pick a song on the left, or drop an audio file anywhere to add one', W / 2, H / 2);
+    g.textAlign = 'left';
+    return;
+  }
 
   const px = playX(), sh = shift(), [rlo, rhi] = S.range;
   const X = t => px + (t - pos) * PPS;
@@ -412,7 +486,7 @@ function draw(pos, sungMidi) {
     const inRange = m >= rlo && m <= rhi;
     g.fillStyle = inRange ? (active ? '#9cc8ff' : '#4f9cff') : (active ? '#ffc09c' : '#ff8a4f');
     g.fillRect(x, Y(m) + 1, w, rh - 2);
-    const label = noteName(m);
+    const label = noteName(m, S.flats);
     if (w > g.measureText(label).width + 6 && rh >= 9) { g.fillStyle = '#08101c'; g.fillText(label, x + 3, Y(m) + rh / 2 + 0.5); }
     else if (w > 10) { g.fillStyle = '#c9d4ea'; g.fillText(label, x, Y(m) - 6); }
   }
@@ -437,14 +511,15 @@ function draw(pos, sungMidi) {
     g.fillStyle = '#39405a';
     g.fillRect(X(c.t), 4, 1, TOP - 8);
     g.fillStyle = pos >= c.t && pos < c.t + c.d ? '#ffd166' : '#b9c0d0';
-    g.fillText(transposeChord(c.label, S.semis), X(c.t) + 5, TOP / 2 + 1);
+    g.fillText(transposeChord(c.label, S.semis, S.flats), X(c.t) + 5, TOP / 2 + 1);
   }
-  g.font = '14px system-ui';
   let lastEnd = -Infinity;
   for (const w of S.an.words) {
     if (w.t < tMin - 3 || w.t > tMax) continue;
+    const now = pos >= w.t && pos < w.t + w.d;
+    g.font = `${now ? '700 ' : ''}15px system-ui`;
     const x = Math.max(X(w.t), lastEnd + 5); // nudge right rather than overprint in fast passages
-    g.fillStyle = pos >= w.t && pos < w.t + w.d ? '#ffffff' : '#9aa1b2';
+    g.fillStyle = now ? '#ffd166' : '#d5d9e3';
     g.fillText(w.w, x, H - BOT / 2);
     lastEnd = x + g.measureText(w.w).width;
   }
@@ -458,7 +533,7 @@ function draw(pos, sungMidi) {
     const isC = ((m % 12) + 12) % 12 === 0;
     if (isBlack(m) || (rh < 9 && !isC && m !== rlo && m !== rhi)) continue;
     g.fillStyle = m === rlo || m === rhi ? '#5dd39e' : isC ? '#e6e8ee' : '#7d8597';
-    g.fillText(noteName(m), GUT - 6, Y(m) + rh / 2 + 0.5);
+    g.fillText(noteName(m, S.flats), GUT - 6, Y(m) + rh / 2 + 0.5);
   }
   g.textAlign = 'left';
 
@@ -483,6 +558,33 @@ cv.addEventListener('pointerup', e => {
   else seek(a);
 });
 
+// The line being sung, large above the roll, with the next one underneath.
+function showLyrics(pos) {
+  const lines = S.lines;
+  let i = S.lineIdx;
+  if (i >= lines.length || (i >= 0 && lines[i].t > pos + 0.5)) i = -1; // jumped backwards
+  while (i + 1 < lines.length && lines[i + 1].t <= pos + 0.5) i++;
+  S.lineIdx = i;
+  // between lines, show the one coming up as soon as the last one has been over for a moment
+  const show = i < 0 || (pos > lines[i].end + 1.5 && i + 1 < lines.length) ? i + 1 : i;
+  const line = lines[show] ?? null;
+  if (line !== S.shownLine) {
+    S.shownLine = line;
+    $('line').replaceChildren(...(line?.words ?? []).flatMap(w => {
+      const span = document.createElement('span');
+      span.textContent = w.w;
+      return [span, ' '];
+    }));
+    $('nextLine').textContent = lines[show + 1]?.words.map(w => w.w).join(' ') ?? '';
+    if (!lines.length) $('nextLine').textContent = 'No lyrics were found for this song';
+  }
+  line?.words.forEach((w, k) => {
+    const span = $('line').children[k];
+    span.classList.toggle('sung', pos >= w.t + w.d);
+    span.classList.toggle('now', pos >= w.t && pos < w.t + w.d);
+  });
+}
+
 function frame() {
   requestAnimationFrame(frame);
   const pos = currentPos();
@@ -495,7 +597,7 @@ function frame() {
     if (hz) {
       sungMidi = hzToMidi(hz);
       const nearest = Math.round(sungMidi), cents = Math.round((sungMidi - nearest) * 100);
-      $('sung').textContent = `${noteName(nearest)} ${cents >= 0 ? '+' : ''}${cents}¢`;
+      $('sung').textContent = `${noteName(nearest, S.flats)} ${cents >= 0 ? '+' : ''}${cents}¢`;
       const t = pos - latency() * S.speed; // you sang this against what you heard a moment ago
       if (S.playing && t >= 0) S.sung[Math.floor(t * SUNG_RATE)] = sungMidi;
     } else $('sung').textContent = '–';
@@ -506,6 +608,8 @@ function frame() {
     if (n) guideOsc.frequency.setValueAtTime(midiToHz(n.midi + shift()), ctx.currentTime);
     guideEnv.gain.setTargetAtTime(n ? 0.3 : 0, ctx.currentTime, 0.015);
     $('time').textContent = `${fmt(pos)} / ${fmt(S.an.duration)}`;
+    if (document.activeElement !== $('seek')) $('seek').value = pos;
+    showLyrics(pos);
   }
   draw(pos, sungMidi);
 }

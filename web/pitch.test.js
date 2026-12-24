@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { detectPitch, hzToMidi, noteName, parseNote, transposeChord } from './pitch.js';
+import { bestShift, detectPitch, hzToMidi, keyName, lyricLines, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
 
 // A voice-like tone: fundamental plus stronger harmonics, the case that causes octave errors.
 function tone(hz, sr = 48000, n = 2048) {
@@ -36,4 +36,35 @@ test('note names and chords', () => {
   assert.equal(parseNote('H9'), null);
   assert.equal(transposeChord('Am', 3), 'Cm');
   assert.equal(transposeChord('C#', -2), 'B');
+  assert.equal(transposeChord('A#m7', 0, true), 'Bbm7');
+  assert.equal(transposeChord('G#maj7', 1), 'Amaj7');
+  assert.equal(transposeChord('Dsus4', -1, true), 'Dbsus4');
+  assert.equal(noteName(58, true), 'Bb3');
+});
+
+test('key names are spelled the way the key is written', () => {
+  const ab = { tonic: 8, mode: 'major' }, gsm = { tonic: 8, mode: 'minor' };
+  assert.equal(keyName(ab), 'Ab major');
+  assert.equal(useFlats(ab), true);
+  assert.equal(keyName(ab, -1), 'G major');
+  assert.equal(useFlats(ab, -1), false);
+  assert.equal(keyName(gsm), 'G# minor');
+  assert.equal(keyName(gsm, -3), 'F minor');
+  assert.equal(useFlats(null), false);
+});
+
+test('lyrics are grouped into lines at pauses and sentence starts', () => {
+  const text = ['I', 'have', 'packed', 'my', 'bags,', "it's", 'on', 'your', 'command', 'Will', 'you', 'call', 'me', 'back?', 'Why', 'so', 'fair'];
+  const words = text.map((w, i) => ({ w, t: i * 0.4 + (i >= 14 ? 3 : 0), d: 0.3 }));
+  const lines = lyricLines(words).map(l => l.words.map(w => w.w).join(' '));
+  assert.deepEqual(lines, ["I have packed my bags, it's on your command", 'Will you call me back?', 'Why so fair']);
+  assert.equal(lyricLines(words)[1].t, 3.6);
+  assert.deepEqual(lyricLines([]), []);
+});
+
+test('bestShift finds the smallest transposition into a range', () => {
+  const notes = [60, 64, 67, 72].map(midi => ({ midi, d: 1 })); // C4-C5
+  assert.deepEqual(bestShift(notes, 41, 62), { shift: -10, outside: 0 }); // F2-D4: top note C5 -> D4
+  assert.deepEqual(bestShift(notes, 55, 74), { shift: 0, outside: 0 });
+  assert.equal(bestShift(notes, 60, 64).outside, 2); // range too narrow: best effort
 });

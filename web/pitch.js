@@ -1,7 +1,10 @@
 // Pitch helpers shared by the app and its node tests.
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
-export const noteName = m => NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+const FLATS = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+const mod12 = n => ((n % 12) + 12) % 12;
+
+export const noteName = (m, flats = false) => (flats ? FLATS : NAMES)[mod12(m)] + (Math.floor(m / 12) - 1);
 export const hzToMidi = hz => 69 + 12 * Math.log2(hz / 440);
 export const midiToHz = m => 440 * 2 ** ((m - 69) / 12);
 
@@ -13,9 +16,44 @@ export function parseNote(s) {
   return pc + (r[2] === '#') - (r[2] === 'b') + 12 * (+r[3] + 1);
 }
 
-export function transposeChord(label, semis) {
+export function transposeChord(label, semis, flats = false) {
   const root = label[1] === '#' ? label.slice(0, 2) : label[0];
-  return NAMES[(NAMES.indexOf(root) + semis + 120) % 12] + label.slice(root.length);
+  return (flats ? FLATS : NAMES)[mod12(NAMES.indexOf(root) + semis)] + label.slice(root.length);
+}
+
+// key: { tonic: 0-11, mode: 'major' | 'minor' } as estimated by the server.
+// Keys whose signature is written in flats (F, Bb, Eb, Ab, Db major and their relative minors).
+export function useFlats(key, semis = 0) {
+  if (!key) return false;
+  return [5, 10, 3, 8, 1].includes(mod12(key.tonic + semis + (key.mode === 'minor' ? 3 : 0)));
+}
+
+export const keyName = (key, semis = 0) =>
+  (useFlats(key, semis) ? FLATS : NAMES)[mod12(key.tonic + semis)] + (key.mode === 'minor' ? ' minor' : ' major');
+
+// Group word-timed lyrics into lines to sing: break on pauses, sentence ends and long runs.
+export function lyricLines(words, gap = 0.8, max = 10) {
+  const lines = [];
+  for (const w of words) {
+    const cur = lines.at(-1), prev = cur?.words.at(-1);
+    const newPhrase = prev && cur.words.length >= 3 && (/[.!?]$/.test(prev.w) || (/^[A-Z]/.test(w.w) && !/^I\b/.test(w.w)));
+    if (!cur || w.t - (prev.t + prev.d) > gap || cur.words.length >= max || newPhrase) lines.push({ t: w.t, end: w.t + w.d, words: [w] });
+    else { cur.words.push(w); cur.end = w.t + w.d; }
+  }
+  return lines;
+}
+
+// Semitone shift (-12..12) that puts the most singing time inside [lo, hi]; the smallest shift wins ties.
+export function bestShift(notes, lo, hi) {
+  const outside = s => notes.reduce((sum, n) => sum + (n.midi + s < lo || n.midi + s > hi ? n.d : 0), 0);
+  let best = 0, bestOut = outside(0);
+  for (let k = 1; k <= 12 && bestOut > 0; k++) {
+    for (const s of [-k, k]) {
+      const out = outside(s);
+      if (out < bestOut - 1e-9) { best = s; bestOut = out; }
+    }
+  }
+  return { shift: best, outside: bestOut };
 }
 
 // YIN pitch detector. Returns Hz, or null for silence / unpitched input.

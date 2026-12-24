@@ -54,7 +54,8 @@ def process(sid: str, upload: Path | None, url: str | None):
             else:
                 step("Converting")
                 pipeline.convert(upload, src)
-                upload.unlink()
+        if upload:  # also covers a re-added song whose source was already converted
+            upload.unlink(missing_ok=True)
         if not all((d / "stems" / f"{s}.flac").exists() for s in pipeline.STEMS):
             pipeline.separate(src, d / "stems", step)
         pipeline.analyze(d, step)
