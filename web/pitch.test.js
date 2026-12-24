@@ -60,6 +60,9 @@ test('lyrics are grouped into lines at pauses and sentence starts', () => {
   assert.deepEqual(lines, ["I have packed my bags, it's on your command", 'Will you call me back?', 'Why so fair']);
   assert.equal(lyricLines(words)[1].t, 3.6);
   assert.deepEqual(lyricLines([]), []);
+  // real lyrics: only their own line breaks count, whatever the pauses and capitals say
+  const real = words.map((w, i) => ({ ...w, ...(i % 6 === 0 ? { nl: true } : {}) }));
+  assert.deepEqual(lyricLines(real).map(l => l.words.length), [6, 6, 5]);
 });
 
 test('bestShift finds the smallest transposition into a range', () => {

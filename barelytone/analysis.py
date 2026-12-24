@@ -1,4 +1,6 @@
 """Pure signal -> symbols helpers (no I/O), so they can be tested without models."""
+import difflib
+import re
 
 import numpy as np
 
@@ -79,6 +81,88 @@ def f0_to_notes(midi, hop_s, min_dur=0.1, onsets=(), switch_s=0.06):
         for a, b in zip(cuts, [*cuts[1:], t1]):
             out.append({"t": round(a, 3), "d": round(b - a, 3), "midi": pitch})
     return out
+
+
+_CJK = "\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af"
+
+
+def tokenize(text):
+    """Words to sing: whitespace-separated, except that each CJK character stands alone."""
+    return [t for t in re.findall(f"[{_CJK}]|[^\\s{_CJK}]+", text) if _norm(t)]
+
+
+def _norm(word):
+    return re.sub(r"[\W_]+", "", word.lower())
+
+
+def lyrics_from_lrc(synced, duration):
+    """Word timings from line-synced lyrics ("[01:02.50] a line"), for when there is no
+    transcription to align against: each line's words are spread evenly until the next line."""
+    lines = []
+    for raw in synced.splitlines():
+        m = re.match(r"\s*\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)", raw)
+        if m and tokenize(m[3]):
+            lines.append((int(m[1]) * 60 + float(m[2]), tokenize(m[3])))
+    words = []
+    for k, (t, toks) in enumerate(lines):
+        end = lines[k + 1][0] if k + 1 < len(lines) else duration
+        step = min(0.5, max(0.05, (end - t) / len(toks)))
+        words += [{"t": round(t + i * step, 3), "d": round(step, 3), "w": tok, **({"nl": True} if i == 0 else {})} for i, tok in enumerate(toks)]
+    return words
+
+
+def align_lyrics(heard_words, text):
+    """Put timings on the true lyrics, using a (mis)heard word-timed transcription.
+
+    heard_words: [{t, d, w}] from speech recognition. text: the real lyrics, one line per line.
+    Returns ([{t, d, w, nl?}], match) where nl marks the first word of a line and match (0..1)
+    says how well the two agree - low means these are probably not the lyrics of this recording.
+    """
+    heard = []
+    for w in heard_words:
+        toks = tokenize(w["w"])
+        heard += [(_norm(tok), w["t"] + k * w["d"] / len(toks), w["d"] / len(toks)) for k, tok in enumerate(toks)]
+    ref = []
+    for line in text.splitlines():
+        if re.fullmatch(r"\s*[\[(].*[\])]\s*", line):  # [Chorus], (x2)
+            continue
+        ref += [(tok, k == 0) for k, tok in enumerate(tokenize(line))]
+    if not heard or not ref:
+        return [], 0.0
+    sm = difflib.SequenceMatcher(None, [h[0] for h in heard], [_norm(r[0]) for r in ref], autojunk=False)
+    times = [None] * len(ref)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                times[j] = heard[i][1:]
+        elif tag == "replace":  # misheard stretch: spread the real words over the same time span
+            start, end = heard[i1][1], heard[i2 - 1][1] + heard[i2 - 1][2]
+            step = (end - start) / (j2 - j1)
+            for k, j in enumerate(range(j1, j2)):
+                times[j] = (start + k * step, step)
+    j = 0
+    while j < len(ref):  # words that were not heard at all: squeeze them in next to a timed neighbour
+        if times[j] is not None:
+            j += 1
+            continue
+        k = j
+        while k < len(ref) and times[k] is None:
+            k += 1
+        n = k - j
+        prev_end = sum(times[j - 1]) if j else None
+        next_start = times[k][0] if k < len(ref) else None
+        if next_start is None:
+            start, width = prev_end or 0.0, n * 0.35
+        else:
+            width = n * 0.35 if prev_end is None else min(n * 0.35, max(0.0, next_start - prev_end))
+            start = max(0.0, next_start - width)
+        for m in range(n):
+            times[j + m] = (start + m * width / n, max(width / n, 0.05))
+        j = k
+    words = []
+    for (tok, first), (t, d) in zip(ref, times):
+        words.append({"t": round(float(t), 3), "d": round(float(d), 3), "w": tok, **({"nl": True} if first else {})})
+    return words, round(sm.ratio(), 3)
 
 
 def beat_grid(beats, total, default_step):

@@ -70,7 +70,24 @@
     </div>
 
     <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position in the song">
-    <div id="lyrics"><p id="line"></p><p id="nextLine"></p></div>
+    <div id="lyrics"><p id="line"></p><p id="nextLine"></p><button id="fixLyrics" hidden>Fix lyrics</button></div>
+
+    <dialog id="lyricsDialog" aria-labelledby="lyricsTitle">
+      <h3 id="lyricsTitle">Lyrics</h3>
+      <p id="lyricsNow" class="hint"></p>
+      <form id="lyricsSearch" class="bar">
+        <input id="lyricsQuery" aria-label="Song title and artist" placeholder="Song title and artist">
+        <button>Search online</button>
+      </form>
+      <ul id="lyricsResults"></ul>
+      <label for="lyricsText">…or paste the lyrics here, one line per line. They are timed to the recording automatically.</label>
+      <textarea id="lyricsText" rows="9"></textarea>
+      <div class="bar">
+        <button id="lyricsApply">Use these lyrics</button>
+        <button id="lyricsRevert" title="Go back to what speech recognition heard in the recording">Use speech recognition instead</button>
+        <button id="lyricsClose">Close</button>
+      </div>
+    </dialog>
 
     </div>
 

@@ -153,10 +153,12 @@ async function loadSong(song) {
   history.replaceState(null, '', `#${song.id}`);
   $('speed').value = String(S.speed);
   $('seek').max = an.duration;
+  $('fixLyrics').hidden = false;
   showKey();
   refresh();
   S.note = null;
   await loadStems();
+  if (S.song === song && !$('status').textContent) lyricsNotice();
 }
 
 let stemTimer;
@@ -419,6 +421,65 @@ $('ab').onclick = () => {
   ch.lead.mute = toTake;
   applyMix();
 };
+
+// ---------- lyrics: look up online, or paste ----------
+const dlg = $('lyricsDialog');
+const pct = m => `${Math.round(100 * m)}%`;
+
+function describeLyrics() {
+  const l = S.an.lyrics ?? { source: 'heard' };
+  $('lyricsNow').textContent = l.source === 'pasted' ? 'Now using the lyrics you provided.'
+    : l.source === 'heard' ? 'No lyrics for this song were found online, so these are what speech recognition heard — expect mistakes. Search with the artist’s name, or paste the real lyrics below.'
+    : `Now using the real lyrics from ${l.source}: “${l.title}” by ${l.artist}.`;
+}
+
+$('fixLyrics').onclick = () => {
+  describeLyrics();
+  $('lyricsQuery').value = S.song.title.replace(/[([{].*?[)\]}]/g, ' ').replace(/\s+/g, ' ').trim();
+  $('lyricsResults').replaceChildren();
+  $('lyricsText').value = '';
+  dlg.showModal();
+};
+$('lyricsClose').onclick = () => dlg.close();
+
+$('lyricsSearch').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = $('lyricsQuery').value.trim();
+  if (q.length < 2) return;
+  const note = text => { const li = document.createElement('li'); li.className = 'hint'; li.textContent = text; $('lyricsResults').replaceChildren(li); };
+  note('Searching…');
+  const r = await fetch(`/api/lyrics?q=${encodeURIComponent(q)}`);
+  if (!r.ok) return note('Could not reach the lyrics service. Check your connection, or paste the lyrics below.');
+  const found = await r.json();
+  if (!found.length) return note('Nothing found. Try “title artist”, or copy the lyrics from a lyrics site and paste them below.');
+  $('lyricsResults').replaceChildren(...found.map(c => {
+    const li = document.createElement('li'), b = document.createElement('button');
+    b.textContent = `${c.title} — ${c.artist} (${fmt(c.duration)}, ${c.source})`;
+    b.onclick = () => { $('lyricsText').value = c.text; $('lyricsApply').focus(); };
+    li.append(b);
+    return li;
+  }));
+});
+
+async function applyLyrics(text) {
+  const r = await fetch(`/api/songs/${S.song.id}/lyrics`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) { $('lyricsNow').textContent = typeof body.detail === 'string' ? body.detail : 'Could not use these lyrics'; return; }
+  Object.assign(S.an, body);
+  Object.assign(S, { lines: lyricLines(S.an.words), lineIdx: -1, shownLine: undefined });
+  dlg.close();
+  const m = body.lyrics.match;
+  status(body.lyrics.source === 'heard' ? 'Back to the automatic transcription'
+    : m < 0.2 ? 'Lyrics set. Very little of it matches what is sung, so the timing may be off — check it is the right song and version'
+    : 'Lyrics set and timed to the recording');
+}
+$('lyricsApply').onclick = () => { if ($('lyricsText').value.trim()) applyLyrics($('lyricsText').value); };
+$('lyricsRevert').onclick = () => applyLyrics('');
+
+// say so once per song when the lyrics on screen are only what was heard
+function lyricsNotice() {
+  if (S.an.words.length && (S.an.lyrics?.source ?? 'heard') === 'heard') status('Lyrics for this song were not found online; showing what was heard. Use “Fix lyrics” to paste the real ones.');
+}
 
 // ---------- piano roll ----------
 const cv = $('roll');

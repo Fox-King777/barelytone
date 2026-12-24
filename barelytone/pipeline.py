@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes, tuning_offset
+from .analysis import beat_grid, align_lyrics, chords_from_chroma, estimate_key, f0_to_notes, lyrics_from_lrc, tuning_offset
 
 STEMS = ["lead", "backing", "drums", "bass", "other"]
 MODELS = Path.home() / ".cache" / "barelytone" / "models"
@@ -16,7 +16,10 @@ KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 SR, HOP = 22050, 512
 F0_HOP = 256  # the pitch track is finer than the chord analysis: note starts land within ~12 ms
-VERSION = 3  # analysis.json format; see upgrade()
+VERSION = 4  # analysis.json format; see upgrade()
+# Web lyrics are trusted over speech recognition. This floor only throws out search results that are
+# plainly a different song (unrelated lyrics score under 0.1; the right song, even badly heard, 0.5+).
+LYRICS_MIN_MATCH = 0.2
 
 
 def convert(upload: Path, out: Path):
@@ -81,6 +84,97 @@ def transcribe_notes(y):
     }
 
 
+def _get_json(url: str):
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"User-Agent": "lyrics-practice-tool"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def _lrclib(query: str):
+    from urllib.parse import urlencode
+
+    return [
+        {"title": x.get("trackName") or "", "artist": x.get("artistName") or "", "duration": x.get("duration") or 0,
+         "text": x["plainLyrics"], "synced": x.get("syncedLyrics") or "", "source": "lrclib.net"}
+        for x in _get_json("https://lrclib.net/api/search?" + urlencode({"q": query})) if x.get("plainLyrics")
+    ]
+
+
+def _lyrics_ovh(query: str):
+    from urllib.parse import quote
+
+    out = []
+    for hit in _get_json("https://api.lyrics.ovh/suggest/" + quote(query, safe="")).get("data", [])[:2]:
+        title, artist = hit.get("title") or "", (hit.get("artist") or {}).get("name") or ""
+        try:
+            text = _get_json(f"https://api.lyrics.ovh/v1/{quote(artist, safe='')}/{quote(title, safe='')}").get("lyrics")
+        except Exception:  # 404: this service does not have the song
+            continue
+        if text:
+            out.append({"title": title, "artist": artist, "duration": hit.get("duration") or 0, "text": text, "synced": "", "source": "lyrics.ovh"})
+    return out
+
+
+def search_lyrics(query: str, limit: int = 8):
+    """Look a song up in the free lyrics databases lrclib.net and lyrics.ovh. Sends only the search text.
+    Raises when neither could be reached."""
+    found, failures = [], 0
+    for source in (_lrclib, _lyrics_ovh):
+        try:
+            found += source(query)[:limit - 2]  # leave room for the second service's results
+        except Exception:
+            failures += 1
+    if failures == 2:
+        raise ConnectionError("No lyrics service could be reached")
+    return found[:limit]
+
+
+def find_lyrics(title: str, heard: list, duration: float):
+    """Real lyrics for a song from the web: the text is trusted as is. What speech recognition
+    heard only picks between the search results, rules out lyrics of a different song, and
+    supplies the word timings; without it, timings come from line-synced lyrics.
+
+    Returns (words, info), or None when no lyrics for this song were found online.
+    """
+    query = " ".join(re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title).replace("-", " ").replace("_", " ").split())
+    if not query:
+        return None
+    try:
+        candidates = search_lyrics(query, limit=6)
+    except Exception:  # offline, or the services are down
+        return None
+    info = lambda c, **kw: {"source": c["source"], "title": c["title"], "artist": c["artist"], **kw}  # noqa: E731
+    if heard:
+        best = max(((*align_lyrics(heard, c["text"]), c) for c in candidates), key=lambda r: r[1], default=None)
+        if best and best[1] >= LYRICS_MIN_MATCH:
+            return best[0], info(best[2], match=best[1])
+        return None
+    for c in candidates:  # nothing was heard to compare with: take the first result that carries timings
+        words = lyrics_from_lrc(c["synced"], duration)
+        if words:
+            return words, info(c)
+    return None
+
+
+def set_lyrics(d: Path, text: str):
+    """Replace a song's lyrics with the given text (timed against the transcription); empty text
+    goes back to the transcription itself. Returns the updated analysis."""
+    p = d / "analysis.json"
+    analysis = json.loads(p.read_text())
+    heard = analysis.get("heard", analysis["words"])
+    if text.strip():
+        words, match = align_lyrics(heard, text)
+        if not words:
+            raise ValueError("There is no transcription to time these lyrics against" if not heard else "No lyrics found in that text")
+        analysis.update(words=words, heard=heard, lyrics={"source": "pasted", "match": match})
+    else:
+        analysis.update(words=heard, heard=heard, lyrics={"source": "heard"})
+    _write_json(p, analysis)
+    return analysis
+
+
 def transcribe_lyrics(y):
     import librosa
 
@@ -126,17 +220,21 @@ def analyze(d: Path, step):
 
     y, _ = librosa.load(d / "stems" / "lead.flac", sr=SR)
     step("Transcribing vocal notes")
-    notes, f0 = transcribe_notes(y)
     analysis = {"v": VERSION, "duration": round(len(y) / SR, 3), **transcribe_notes(y)}
-    step("Transcribing lyrics")
-    words = transcribe_lyrics(y)
-    analysis["words"] = transcribe_lyrics(y)
+    step("Listening to the words")
+    heard = transcribe_lyrics(y)
+    step("Looking up the lyrics online")
+    analysis.update(_lyrics(d, heard, analysis["duration"]))
     step("Detecting chords")
-    chords = detect_chords(d / "stems")
-    analysis = {"duration": round(len(y) / SR, 3), "hop": HOP / SR, "notes": notes, "f0": f0, "words": words, "chords": chords}
-    (d / "analysis.json").write_text(json.dumps(analysis))
     analysis["chords"], analysis["key"] = detect_chords(d / "stems")
     _write_json(d / "analysis.json", analysis)
+
+
+def _lyrics(d: Path, heard: list, duration: float) -> dict:
+    """Lyrics from the web when they exist; what speech recognition heard is the fallback."""
+    found = find_lyrics(json.loads((d / "meta.json").read_text()).get("title", ""), heard, duration)
+    words, info = found or (heard, {"source": "heard"})
+    return {"words": words, "heard": heard, "lyrics": info}
 
 
 def _write_json(p: Path, data):
@@ -153,6 +251,10 @@ def upgrade(d: Path):
         import librosa
 
         analysis.update(transcribe_notes(librosa.load(d / "stems" / "lead.flac", sr=SR)[0]))
+        analysis["heard"] = analysis["words"]
+    if analysis.get("v", 1) < 4 and analysis.get("lyrics", {}).get("source", "heard") == "heard":
+        # v4: lyrics from the web come first; only a failed lookup keeps the transcription
+        analysis.update(_lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"]))
     if analysis.get("v", 1) < VERSION:
         analysis["v"] = VERSION
         _write_json(p, analysis)

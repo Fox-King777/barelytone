@@ -26,6 +26,15 @@ main { display: flex; flex-direction: column; min-width: 0; padding: 12px 16px; 
 body.dropping::after { content: "Drop the audio file to add it"; position: fixed; inset: 0; display: grid; place-items: center; font-size: 24px; background: #12141ae0; border: 3px dashed var(--accent); pointer-events: none; }
 #seek { width: 100%; padding: 0; margin: 0; accent-color: var(--accent); }
 #lyrics { text-align: center; min-height: 58px; position: relative; }
+#fixLyrics { position: absolute; right: 0; top: 0; font-size: 12px; color: var(--dim); }
+dialog { width: min(640px, 92vw); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+dialog::backdrop { background: #000a; }
+dialog h3 { margin: 0 0 6px; }
+dialog label { display: block; color: var(--dim); margin: 10px 0 4px; }
+dialog textarea { width: 100%; font: inherit; color: var(--text); background: #262b38; border: 1px solid var(--line); border-radius: 6px; padding: 8px; margin-bottom: 10px; }
+#lyricsQuery { flex: 1; }
+#lyricsResults { list-style: none; padding: 0; margin: 8px 0 0; max-height: 150px; overflow-y: auto; }
+#lyricsResults button { width: 100%; text-align: left; margin-bottom: 4px; }
 #lyrics p { margin: 0; }
 #line { font-size: 22px; font-weight: 600; color: #7d8597; }
 #line .sung { color: var(--text); }

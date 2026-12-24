@@ -32,12 +32,14 @@ export const keyName = (key, semis = 0) =>
   (useFlats(key, semis) ? FLATS : NAMES)[mod12(key.tonic + semis)] + (key.mode === 'minor' ? ' minor' : ' major');
 
 // Group word-timed lyrics into lines to sing: break on pauses, sentence ends and long runs.
+// Real lyrics come with their own line breaks (w.nl marks the first word of a line).
 export function lyricLines(words, gap = 0.8, max = 10) {
-  const lines = [];
+  const lines = [], real = words.some(w => w.nl);
   for (const w of words) {
     const cur = lines.at(-1), prev = cur?.words.at(-1);
     const newPhrase = prev && cur.words.length >= 3 && (/[.!?]$/.test(prev.w) || (/^[A-Z]/.test(w.w) && !/^I\b/.test(w.w)));
-    if (!cur || w.t - (prev.t + prev.d) > gap || cur.words.length >= max || newPhrase) lines.push({ t: w.t, end: w.t + w.d, words: [w] });
+    const brk = real ? w.nl : w.t - (prev?.t + prev?.d) > gap || cur?.words.length >= max || newPhrase;
+    if (!cur || brk) lines.push({ t: w.t, end: w.t + w.d, words: [w] });
     else { cur.words.push(w); cur.end = w.t + w.d; }
   }
   return lines;

@@ -12,6 +12,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from . import pipeline
 
@@ -115,6 +116,31 @@ def analysis(sid: str):
     with upgrade_lock:
         pipeline.upgrade(d)
     return FileResponse(d / "analysis.json", media_type="application/json")
+
+
+@app.get("/api/lyrics")
+def lyrics_search(q: str = Query(..., min_length=2, max_length=200)):
+    try:
+        return pipeline.search_lyrics(q)
+    except Exception:
+        raise HTTPException(502, "Could not reach the lyrics services")
+
+
+class LyricsText(BaseModel):
+    text: str
+
+
+@app.put("/api/songs/{sid}/lyrics")
+def set_lyrics(sid: str, body: LyricsText):
+    d = song_dir(sid)
+    if not (d / "analysis.json").exists():
+        raise HTTPException(409, "Song is not processed yet")
+    with upgrade_lock:
+        try:
+            a = pipeline.set_lyrics(d, body.text)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    return {"words": a["words"], "lyrics": a["lyrics"]}
 
 
 @app.get("/api/songs/{sid}/stems/{stem}")

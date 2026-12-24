@@ -1,6 +1,6 @@
 import numpy as np
 
-from barelytone.analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes, tuning_offset
+from barelytone.analysis import align_lyrics, beat_grid, chords_from_chroma, estimate_key, f0_to_notes, lyrics_from_lrc, tuning_offset
 
 
 def test_beat_grid_fills_drumless_stretches():
@@ -44,6 +44,35 @@ def test_tuning_offset():
     sung = np.array([57.3, 59.28, np.nan, 61.33, 64.3, 57.31])
     assert tuning_offset(sung) == 0.3
     assert tuning_offset(np.array([np.nan])) == 0.0
+
+
+def test_align_lyrics_fixes_misheard_words_and_keeps_timing():
+    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate(
+        "You and my heartburn you had me enter its too high of a price".split())]
+    text = "[Chorus]\nYou are my heartbeat, you had me at hello\nIt's too high of a price"
+    words, match = align_lyrics(heard, text)
+    assert " ".join(w["w"] for w in words) == "You are my heartbeat, you had me at hello It's too high of a price"
+    assert [w["w"] for w in words if w.get("nl")] == ["You", "It's"]
+    by = {w["w"]: w for w in words}
+    assert by["my"]["t"] == 1.0 and by["heartbeat,"]["t"] == 1.5 and by["price"]["t"] == 6.5
+    assert 3.5 <= by["at"]["t"] < by["hello"]["t"] < by["It's"]["t"] == 4.0
+    assert all(a["t"] <= b["t"] for a, b in zip(words, words[1:]))
+    assert match > 0.7
+
+
+def test_align_lyrics_rejects_the_wrong_song_and_handles_cjk():
+    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate("never gonna give you up".split())]
+    assert align_lyrics(heard, "Is this the real life\nIs this just fantasy")[1] < 0.3
+    assert align_lyrics(heard, "") == ([], 0.0)
+    words, match = align_lyrics([{"w": "月亮代表", "t": 1.0, "d": 2.0}, {"w": "我的心", "t": 3.0, "d": 1.5}], "月亮代表我的心")
+    assert [w["w"] for w in words] == list("月亮代表我的心") and match == 1.0
+    assert words[1]["t"] == 1.5 and words[4]["t"] == 3.0
+
+
+def test_lyrics_from_lrc_spreads_words_over_each_line():
+    words = lyrics_from_lrc("[00:10.00] We're no strangers\n[00:11.50]\n[00:12.00] to love\nnot a timed line", 30)
+    assert [(w["w"], w["t"]) for w in words] == [("We're", 10.0), ("no", 10.5), ("strangers", 11.0), ("to", 12.0), ("love", 12.5)]
+    assert [w["w"] for w in words if w.get("nl")] == ["We're", "to"]
 
 
 def test_chords_from_chroma_labels_and_merges():
