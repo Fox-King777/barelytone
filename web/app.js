@@ -141,6 +141,7 @@ async function loadSong(song) {
   try { saved = JSON.parse(store(`song:${song.id}`, '{}')) || {}; } catch { /* start from defaults */ }
   Object.assign(S, {
     song, an, pos: 0, loop: null, pendingA: null, lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
+    tune: an.tuning || 0, // semitones the recording sits off concert pitch; notes and your pitch are shown relative to it
     semis: clamp(saved.semis | 0, -12, 12), octave: clamp(saved.octave | 0, -2, 2),
     speed: [...$('speed').options].some(o => +o.value === saved.speed) ? saved.speed : 1,
     minMidi: midis.length ? Math.min(...midis) : 48, maxMidi: midis.length ? Math.max(...midis) : 72,
@@ -595,7 +596,7 @@ function frame() {
     S.analyser.getFloatTimeDomainData(S.micBuf);
     const hz = detectPitch(S.micBuf, ctx.sampleRate);
     if (hz) {
-      sungMidi = hzToMidi(hz);
+      sungMidi = hzToMidi(hz) - (S.tune || 0);
       const nearest = Math.round(sungMidi), cents = Math.round((sungMidi - nearest) * 100);
       $('sung').textContent = `${noteName(nearest, S.flats)} ${cents >= 0 ? '+' : ''}${cents}¢`;
       const t = pos - latency() * S.speed; // you sang this against what you heard a moment ago
@@ -605,7 +606,9 @@ function frame() {
 
   if (S.an) {
     const n = S.playing ? noteAt(pos) : null;
-    if (n) guideOsc.frequency.setValueAtTime(midiToHz(n.midi + shift()), ctx.currentTime);
+    if (n) guideOsc.frequency.setValueAtTime(midiToHz(n.midi + shift() + S.tune), ctx.currentTime);
+    if (n && n !== S.guideNote) guideEnv.gain.setValueAtTime(0.05, ctx.currentTime); // re-strike, so repeated notes are heard as separate
+    S.guideNote = n;
     guideEnv.gain.setTargetAtTime(n ? 0.3 : 0, ctx.currentTime, 0.015);
     $('time').textContent = `${fmt(pos)} / ${fmt(S.an.duration)}`;
     if (document.activeElement !== $('seek')) $('seek').value = pos;

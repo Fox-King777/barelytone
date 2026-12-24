@@ -8,14 +8,15 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes
+from .analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes, tuning_offset
 
 STEMS = ["lead", "backing", "drums", "bass", "other"]
 MODELS = Path.home() / ".cache" / "barelytone" / "models"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 SR, HOP = 22050, 512
-VERSION = 2  # analysis.json format; see upgrade()
+F0_HOP = 256  # the pitch track is finer than the chord analysis: note starts land within ~12 ms
+VERSION = 3  # analysis.json format; see upgrade()
 
 
 def convert(upload: Path, out: Path):
@@ -61,16 +62,23 @@ def separate(src: Path, out: Path, step):
 
 
 def transcribe_notes(y):
+    """Lead vocal -> {notes, f0, hop, tuning}. Pitches are relative to the song's own tuning."""
     import librosa
 
-    f0, _, _ = librosa.pyin(y, fmin=librosa.note_to_hz("C2"), fmax=librosa.note_to_hz("C6"), sr=SR, hop_length=HOP)
+    f0, _, _ = librosa.pyin(y, fmin=librosa.note_to_hz("C2"), fmax=librosa.note_to_hz("C6"), sr=SR, hop_length=F0_HOP)
     midi = librosa.hz_to_midi(f0)
     # separation leaves faint bleed that pyin happily tracks; ignore near-silent frames
-    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=HOP)[0]
+    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=F0_HOP)[0]
     n = min(len(midi), len(rms))
     midi = midi[:n]
     midi[rms[:n] < 0.03 * rms.max()] = np.nan
-    return f0_to_notes(midi, HOP / SR), [None if np.isnan(m) else round(float(m), 2) for m in midi]
+    tuning = tuning_offset(midi)
+    midi -= tuning
+    onsets = librosa.onset.onset_detect(y=y, sr=SR, hop_length=F0_HOP, units="time", delta=0.15)
+    return {
+        "notes": f0_to_notes(midi, F0_HOP / SR, onsets=onsets), "hop": F0_HOP / SR, "tuning": tuning,
+        "f0": [None if np.isnan(m) else round(float(m), 2) for m in midi],
+    }
 
 
 def transcribe_lyrics(y):
@@ -119,17 +127,15 @@ def analyze(d: Path, step):
     y, _ = librosa.load(d / "stems" / "lead.flac", sr=SR)
     step("Transcribing vocal notes")
     notes, f0 = transcribe_notes(y)
+    analysis = {"v": VERSION, "duration": round(len(y) / SR, 3), **transcribe_notes(y)}
     step("Transcribing lyrics")
     words = transcribe_lyrics(y)
+    analysis["words"] = transcribe_lyrics(y)
     step("Detecting chords")
     chords = detect_chords(d / "stems")
     analysis = {"duration": round(len(y) / SR, 3), "hop": HOP / SR, "notes": notes, "f0": f0, "words": words, "chords": chords}
     (d / "analysis.json").write_text(json.dumps(analysis))
-    chords, key = detect_chords(d / "stems")
-    analysis = {
-        "v": VERSION, "duration": round(len(y) / SR, 3), "hop": HOP / SR,
-        "notes": notes, "f0": f0, "words": words, "chords": chords, "key": key,
-    }
+    analysis["chords"], analysis["key"] = detect_chords(d / "stems")
     _write_json(d / "analysis.json", analysis)
 
 
@@ -143,6 +149,10 @@ def upgrade(d: Path):
     analysis = json.loads(p.read_text())
     if analysis.get("v", 1) < 2:  # v2: richer chords, song key
         analysis["chords"], analysis["key"] = detect_chords(d / "stems")
+    if analysis.get("v", 1) < 3:  # v3: Viterbi note segmentation
+        import librosa
+
+        analysis.update(transcribe_notes(librosa.load(d / "stems" / "lead.flac", sr=SR)[0]))
     if analysis.get("v", 1) < VERSION:
         analysis["v"] = VERSION
         _write_json(p, analysis)

@@ -1,25 +1,84 @@
 """Pure signal -> symbols helpers (no I/O), so they can be tested without models."""
 
 import numpy as np
-from scipy.signal import medfilt
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
-def f0_to_notes(midi, hop_s, min_dur=0.09):
-    """Segment a per-frame pitch track (float MIDI, NaN = unvoiced) into notes."""
-    # shortcut: semitone rounding + median filter, so wide vibrato and slides split
-    # into several notes; upgrade to an HMM note tracker if the roll looks choppy.
-    p = medfilt(np.nan_to_num(np.round(midi)), 5)
-    notes, start = [], 0
-    for i in range(1, len(p) + 1):
-        if i == len(p) or p[i] != p[start]:
-            if p[start] > 0 and (i - start) * hop_s >= min_dur:
-                notes.append({"t": round(start * hop_s, 3), "d": round((i - start) * hop_s, 3), "midi": int(p[start])})
-            start = i
-    return notes
+def tuning_offset(midi):
+    """How far (in semitones, -0.5..0.5) the singing sits from concert pitch on average,
+    for recordings that are not tuned to A440."""
+    x = np.asarray(midi, float)
+    x = x[~np.isnan(x)]
+    if not len(x):
+        return 0.0
+    offsets = np.arange(-0.5, 0.5, 0.05)
+    spread = [np.mean(np.abs((x - o + 0.5) % 1 - 0.5)) for o in offsets]
+    return round(float(offsets[int(np.argmin(spread))]), 2) + 0.0  # + 0.0: no "-0.0"
 
 
+def f0_to_notes(midi, hop_s, min_dur=0.1, onsets=(), switch_s=0.06):
+    """Segment a per-frame pitch track (float MIDI, NaN = unvoiced) into notes.
+
+    Each voiced stretch is decoded with Viterbi over semitone states: leaving a note costs
+    `switch_s` seconds' worth of one-semitone error, so vibrato and pitch hovering between two
+    semitones stay one note and a slide becomes one step instead of a staircase.
+    onsets: times (s) where the singer re-articulates; a held pitch is split there.
+    """
+    midi = np.asarray(midi, float).copy()
+    idx = np.flatnonzero(~np.isnan(midi))
+    for a, b in zip(idx[:-1], idx[1:]):  # bridge 1-2 frame dropouts inside a held note
+        if 1 < b - a <= 3 and abs(midi[a] - midi[b]) < 1:
+            midi[a + 1:b] = np.linspace(midi[a], midi[b], b - a + 1)[1:-1]
+    voiced = ~np.isnan(midi)
+    switch = switch_s / hop_s
+    segs = []  # [start frame, end frame, pitch]
+    edges = np.flatnonzero(np.diff(np.r_[0, voiced.astype(int), 0]))
+    for s, e in zip(edges[::2], edges[1::2]):
+        x = midi[s:e]
+        states = np.arange(int(np.floor(x.min())), int(np.ceil(x.max())) + 1)
+        cost = np.minimum((x[:, None] - states[None, :]) ** 2, 4.0)
+        back = np.zeros(cost.shape, dtype=int)
+        total = cost[0].copy()
+        for i in range(1, len(x)):
+            best = int(total.argmin())
+            stay = total <= total[best] + switch
+            back[i] = np.where(stay, np.arange(len(states)), best)
+            total = np.where(stay, total, total[best] + switch) + cost[i]
+        path = np.zeros(len(x), dtype=int)
+        path[-1] = int(total.argmin())
+        for i in range(len(x) - 1, 0, -1):
+            path[i - 1] = back[i, path[i]]
+        cuts = [0, *(np.flatnonzero(np.diff(path)) + 1), len(x)]
+        segs += [[s + a, s + b, int(states[path[a]])] for a, b in zip(cuts[:-1], cuts[1:])]
+
+    # a too-short note is an ornament or the slide into its neighbour: fold it in, or drop it if it stands alone
+    short = lambda seg: (seg[1] - seg[0]) * hop_s < min_dur  # noqa: E731
+    kept = []
+    for k, seg in enumerate(segs):
+        nxt = segs[k + 1] if k + 1 < len(segs) else None
+        if not short(seg):
+            kept.append(seg)
+        elif nxt and nxt[0] == seg[1]:
+            nxt[0] = seg[0]
+        elif kept and kept[-1][1] == seg[0]:
+            kept[-1][1] = seg[1]
+    notes = []
+    for s, e, pitch in kept:
+        if notes and notes[-1][2] == pitch and notes[-1][1] == s:
+            notes[-1][1] = e
+        else:
+            notes.append([s, e, pitch])
+    out = []
+    for s, e, pitch in notes:
+        t0, t1 = float(s * hop_s), float(e * hop_s)
+        cuts = [t0]
+        for o in onsets:
+            if o - cuts[-1] >= min_dur and t1 - o >= min_dur:
+                cuts.append(float(o))
+        for a, b in zip(cuts, [*cuts[1:], t1]):
+            out.append({"t": round(a, 3), "d": round(b - a, 3), "midi": pitch})
+    return out
 
 
 def beat_grid(beats, total, default_step):

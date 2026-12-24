@@ -1,6 +1,6 @@
 import numpy as np
 
-from barelytone.analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes
+from barelytone.analysis import beat_grid, chords_from_chroma, estimate_key, f0_to_notes, tuning_offset
 
 
 def test_beat_grid_fills_drumless_stretches():
@@ -21,6 +21,29 @@ def test_f0_to_notes_segments_and_drops_blips():
     assert [n["midi"] for n in notes] == [45, 60]
     assert notes[0]["t"] == 0 and abs(notes[0]["d"] - 0.4) < 0.05
     assert abs(notes[1]["t"] - 0.64) < 0.05
+
+
+def test_notes_survive_vibrato_drift_and_slides():
+    hop = 0.01
+    t = np.arange(60) * hop
+    vibrato = 60 + 0.7 * np.sin(2 * np.pi * 6 * t)  # wide vibrato around C4
+    drift = np.full(40, 62.45) + np.tile([0.1, -0.1], 20)  # hovering on the D4/D#4 border
+    slide = np.linspace(62.5, 67, 8)  # quick scoop up to G4
+    held = np.full(50, 67.0)
+    notes = f0_to_notes(np.concatenate([vibrato, drift, slide, held]), hop)
+    assert [n["midi"] for n in notes] == [60, 62, 67]
+    assert abs(notes[0]["d"] - 0.6) < 0.03 and abs(notes[2]["t"] - 1.04) < 0.06
+
+
+def test_notes_split_where_the_singer_rearticulates():
+    notes = f0_to_notes(np.full(100, 57.0), 0.01, onsets=[0.02, 0.5, 0.97])
+    assert [(n["t"], n["d"], n["midi"]) for n in notes] == [(0.0, 0.5, 57), (0.5, 0.5, 57)]
+
+
+def test_tuning_offset():
+    sung = np.array([57.3, 59.28, np.nan, 61.33, 64.3, 57.31])
+    assert tuning_offset(sung) == 0.3
+    assert tuning_offset(np.array([np.nan])) == 0.0
 
 
 def test_chords_from_chroma_labels_and_merges():
