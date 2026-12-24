@@ -3,17 +3,15 @@ import json
 import logging
 import re
 import subprocess
-import urllib.request
-from html import unescape as html_unescape
 from pathlib import Path
 from urllib.parse import urlparse
 
 import numpy as np
 
-from .analysis import chords_from_chroma, f0_to_notes
+from .analysis import beat_grid, chords_from_chroma, f0_to_notes
 
 STEMS = ["lead", "backing", "drums", "bass", "other"]
-MODELS = Path.home() / ".cache" / "singbuddy" / "models"
+MODELS = Path.home() / ".cache" / "barelytone" / "models"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 SR, HOP = 22050, 512
@@ -32,18 +30,6 @@ def download(url: str, d: Path) -> str:
 
     if urlparse(url).scheme not in ("http", "https"):
         raise ValueError("Only http(s) links are supported")
-    if urlparse(url).hostname == "open.spotify.com":
-        # Spotify audio is DRM-protected: read the track name from the page and
-        # take the matching audio from YouTube instead.
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
-        m = re.search(r"<title>(.*?)</title>", html, re.S)
-        if not m:
-            raise ValueError("Could not read the track name from Spotify")
-        # "Title - Song, Lyrics, and Music Video by Artist | Spotify" -> "Title Artist"
-        name = re.sub(r"\s*\|\s*Spotify\s*$", "", html_unescape(m.group(1)))
-        name = re.sub(r" - [Ss]ong\b.*? by ", " ", name)
-        url = f"ytsearch1:{name.strip()} audio"
     opts = {
         "format": "bestaudio/best", "outtmpl": str(d / "source.%(ext)s"), "noplaylist": True, "quiet": True,
         "js_runtimes": {"deno": {}, "node": {}},  # YouTube needs a JS runtime; node is usually the one installed
@@ -113,6 +99,7 @@ def detect_chords(stems: Path):
     if len(beats) < 8:  # no usable drums: fall back to a half-second grid
         beats = np.arange(0, chroma.shape[1], int(0.5 * SR / HOP))
     frames = librosa.util.fix_frames(beats, x_min=0, x_max=chroma.shape[1])
+    frames = beat_grid(beats, chroma.shape[1], default_step=0.5 * SR / HOP)
     synced = librosa.util.sync(chroma, frames, aggregate=np.median, pad=False)
     return chords_from_chroma(synced, librosa.frames_to_time(frames, sr=SR, hop_length=HOP))
 
@@ -129,6 +116,8 @@ def analyze(d: Path, step):
     chords = detect_chords(d / "stems")
     analysis = {"duration": round(len(y) / SR, 3), "hop": HOP / SR, "notes": notes, "f0": f0, "words": words, "chords": chords}
     (d / "analysis.json").write_text(json.dumps(analysis))
+
+
 
 
 def render(src: Path, out: Path, semitones: int, speed: float):

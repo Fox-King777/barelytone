@@ -1,6 +1,16 @@
 import numpy as np
 
-from singbuddy.analysis import chords_from_chroma, f0_to_notes
+from barelytone.analysis import beat_grid, chords_from_chroma, f0_to_notes
+
+
+def test_beat_grid_fills_drumless_stretches():
+    # beats every 20 frames, but only between 400 and 600 (drums enter late and leave early)
+    grid = beat_grid(np.arange(400, 601, 20), total=1000, default_step=21)
+    assert grid[0] == 0 and grid[-1] == 1000
+    assert np.diff(grid).max() <= 30 and np.diff(grid).min() >= 10
+    assert set(range(400, 601, 20)) <= set(grid.tolist())
+    # no beats at all: even grid at the default step
+    assert np.diff(beat_grid([], total=210, default_step=21)).tolist() == [21] * 10
 
 
 def test_f0_to_notes_segments_and_drops_blips():
@@ -24,3 +34,4 @@ def test_chords_from_chroma_labels_and_merges():
     chords = chords_from_chroma(chroma, np.arange(10) * 0.5)
     assert [ch["label"] for ch in chords] == ["C", "G", "Am"]
     assert chords[1]["t"] == 1.5 and chords[1]["d"] == 1.5
+

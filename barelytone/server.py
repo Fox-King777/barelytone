@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "library"
 LIB.mkdir(exist_ok=True)
 
-app = FastAPI(title="SingBuddy")
+app = FastAPI(title="Barelytone")
 jobs = ThreadPoolExecutor(max_workers=1)  # one song at a time: the models want the whole GPU
 meta_lock = threading.Lock()
 
