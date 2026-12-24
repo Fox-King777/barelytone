@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SingBuddy</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <aside>
+    <h1>SingBuddy</h1>
+    <form id="add">
+      <label>Audio file <input type="file" id="file" accept="audio/*,.mp3,.wav,.flac,.m4a"></label>
+      <label>or a YouTube / Spotify link <input type="url" id="url" placeholder="https://…"></label>
+      <button>Add song</button>
+    </form>
+    <ul id="songs"></ul>
+  </aside>
+
+  <main>
+    <header>
+      <h2 id="title">Pick or add a song</h2>
+      <span id="status" role="status"></span>
+    </header>
+
+    <div class="bar">
+      <button id="play" title="Space">Play</button>
+      <span id="time">0:00 / 0:00</span>
+      <span class="group">Key
+        <button data-key="-12" aria-label="Key down an octave">−8va</button>
+        <button data-key="-1" aria-label="Key down a semitone">−1</button>
+        <output id="key">0</output>
+        <button data-key="1" aria-label="Key up a semitone">+1</button>
+        <button data-key="12" aria-label="Key up an octave">+8va</button>
+      </span>
+      <span class="group" title="Moves only the target notes and guide melody, e.g. to sing a song an octave below the original singer">Target octave
+        <button data-oct="-1" aria-label="Target notes down an octave">−</button>
+        <output id="oct">0</output>
+        <button data-oct="1" aria-label="Target notes up an octave">+</button>
+      </span>
+      <label class="group">Speed
+        <select id="speed">
+          <option value="0.5">50%</option><option value="0.6">60%</option><option value="0.75">75%</option>
+          <option value="0.85">85%</option><option value="1" selected>100%</option>
+          <option value="1.15">115%</option><option value="1.25">125%</option>
+        </select>
+      </label>
+      <span class="group">Loop
+        <button id="loopA">Set A</button>
+        <button id="loopB">Set B</button>
+        <button id="loopClear">Clear</button>
+      </span>
+    </div>
+
+    <div class="bar">
+      <button id="mic" aria-pressed="false">Mic off</button>
+      <output id="sung" aria-label="Note you are singing">–</output>
+      <button id="rec" aria-pressed="false">● Record</button>
+      <button id="ab" disabled>A/B: original</button>
+      <label class="group">My range
+        <input id="lo" size="3" aria-label="Lowest comfortable note"> –
+        <input id="hi" size="3" aria-label="Highest comfortable note">
+      </label>
+      <label class="group" title="Delay between the sound leaving the app and your voice coming back in. Raise it (about 150–250 for Bluetooth headphones) if your pitch line trails the notes.">Mic latency
+        <input id="latency" type="number" min="0" max="500" step="10"> ms
+      </label>
+      <span class="hint">Click the roll to seek · Shift-drag to loop a section · use headphones with the mic</span>
+    </div>
+
+    <canvas id="roll" aria-label="Piano roll: target vocal notes, lyrics, chords and your sung pitch"></canvas>
+
+    <div id="mixer"></div>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

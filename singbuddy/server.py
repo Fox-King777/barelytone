@@ -1,0 +1,141 @@
+"""Local web server: song library, processing jobs, stem rendering."""
+import hashlib
+import json
+import re
+import shutil
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import pipeline
+
+ROOT = Path(__file__).resolve().parent.parent
+LIB = ROOT / "library"
+LIB.mkdir(exist_ok=True)
+
+app = FastAPI(title="SingBuddy")
+jobs = ThreadPoolExecutor(max_workers=1)  # one song at a time: the models want the whole GPU
+meta_lock = threading.Lock()
+
+
+def set_meta(sid: str, **kw) -> dict:
+    with meta_lock:
+        p = LIB / sid / "meta.json"
+        meta = json.loads(p.read_text()) if p.exists() else {}
+        meta.update(kw)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(meta))
+        tmp.replace(p)
+        return meta
+
+
+def song_dir(sid: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{12}", sid) or not (LIB / sid / "meta.json").exists():
+        raise HTTPException(404, "Unknown song")
+    return LIB / sid
+
+
+def process(sid: str, upload: Path | None, url: str | None):
+    d = LIB / sid
+    step = lambda s: set_meta(sid, step=s)  # noqa: E731
+    try:
+        src = d / "source.flac"
+        if not src.exists():
+            if url:
+                step("Downloading")
+                set_meta(sid, title=pipeline.download(url, d))
+            else:
+                step("Converting")
+                pipeline.convert(upload, src)
+                upload.unlink()
+        if not all((d / "stems" / f"{s}.flac").exists() for s in pipeline.STEMS):
+            pipeline.separate(src, d / "stems", step)
+        pipeline.analyze(d, step)
+        set_meta(sid, status="ready", step="")
+    except Exception as e:
+        traceback.print_exc()
+        set_meta(sid, status="error", step=str(e)[:300] or type(e).__name__)
+
+
+# A job that was running when the server stopped will never finish; say so.
+for _p in LIB.glob("*/meta.json"):
+    if json.loads(_p.read_text()).get("status") == "processing":
+        set_meta(_p.parent.name, status="error", step="Interrupted - add the song again to resume")
+
+
+@app.get("/api/songs")
+def list_songs():
+    songs = [json.loads(p.read_text()) for p in LIB.glob("*/meta.json")]
+    return sorted(songs, key=lambda m: -m.get("added", 0))
+
+
+@app.post("/api/songs")
+def add_song(file: UploadFile | None = File(None), url: str | None = Form(None)):
+    url = (url or "").strip()
+    upload = None
+    if file is not None and file.filename:
+        h = hashlib.sha1()
+        tmp = LIB / f"upload-{time.time_ns()}"
+        with tmp.open("wb") as out:
+            while chunk := file.file.read(1 << 20):
+                h.update(chunk)
+                out.write(chunk)
+        sid, title = h.hexdigest()[:12], Path(file.filename).stem
+        (LIB / sid).mkdir(exist_ok=True)
+        upload = LIB / sid / "upload"
+        tmp.replace(upload)
+    elif re.match(r"https?://", url):
+        sid, title = hashlib.sha1(url.encode()).hexdigest()[:12], url
+        (LIB / sid).mkdir(exist_ok=True)
+    else:
+        raise HTTPException(400, "Send an audio file or an http(s) link")
+    meta = set_meta(sid)
+    if meta.get("status") in ("ready", "processing"):  # already in the library
+        if upload and meta["status"] == "ready":
+            upload.unlink()
+        return meta
+    meta = set_meta(sid, id=sid, title=meta.get("title", title), status="processing", step="Queued", added=meta.get("added", time.time()))
+    jobs.submit(process, sid, upload, url or None)
+    return meta
+
+
+@app.get("/api/songs/{sid}/analysis")
+def analysis(sid: str):
+    return FileResponse(song_dir(sid) / "analysis.json", media_type="application/json")
+
+
+@app.get("/api/songs/{sid}/stems/{stem}")
+def stem_audio(sid: str, stem: str, semitones: int = Query(0, ge=-12, le=12), speed: float = Query(1.0, ge=0.5, le=1.5)):
+    d = song_dir(sid)
+    if stem not in pipeline.STEMS:
+        raise HTTPException(404, "Unknown stem")
+    src = d / "stems" / f"{stem}.flac"
+    if not src.exists():
+        raise HTTPException(409, "Song is not processed yet")
+    if stem == "drums":
+        semitones = 0  # pitch-shifted drums just sound wrong; they only follow the tempo
+    speed = round(speed, 2)
+    if semitones == 0 and speed == 1:
+        return FileResponse(src, media_type="audio/flac")
+    out = d / "renders" / f"{stem}_{semitones}_{speed:.2f}.flac"
+    if not out.exists():
+        pipeline.render(src, out, semitones, speed)
+    return FileResponse(out, media_type="audio/flac")
+
+
+@app.delete("/api/songs/{sid}")
+def delete_song(sid: str):
+    d = song_dir(sid)
+    if json.loads((d / "meta.json").read_text()).get("status") == "processing":
+        raise HTTPException(409, "Song is still processing")
+    shutil.rmtree(d)
+    return {"ok": True}
+
+
+app.mount("/", StaticFiles(directory=ROOT / "web", html=True))
