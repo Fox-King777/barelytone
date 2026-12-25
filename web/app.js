@@ -336,7 +336,7 @@ document.addEventListener('keydown', ev => {
   if (e.code === 'Escape' && S.an) setLoop(null);
   if (S.edit && S.sel && !slider) {
     if (e.code === 'Delete' || e.code === 'Backspace') { e.preventDefault(); deleteNote(); }
-    if (e.code === 'ArrowUp' || e.code === 'ArrowDown') {
+    if ((e.code === 'ArrowUp' || e.code === 'ArrowDown') && 'midi' in S.sel) {
       e.preventDefault();
       pushUndo();
       S.sel.midi = clamp(S.sel.midi + (e.code === 'ArrowUp' ? 1 : -1), 0, 127);
@@ -629,14 +629,14 @@ function draw(pos, sungMidi) {
     const now = pos >= w.t && pos < w.t + w.d;
     g.font = `${now ? '700 ' : ''}15px system-ui`;
     const x = Math.max(X(w.t), lastEnd + 5); // nudge right rather than overprint in fast passages
-    g.fillStyle = now ? '#ffd166' : '#d5d9e3';
+    g.fillStyle = now ? '#ffd166' : S.sel === w ? '#ffffff' : '#d5d9e3';
     g.fillText(w.w, x, H - BOT / 2);
     lastEnd = x + g.measureText(w.w).width;
     S.wordRects.push({ w, x, width: lastEnd - x });
     if (S.edit) { // a slim bar for how long the word lasts: its left end is the start time, the right end can be dragged
       const bx = X(w.t), bw = Math.max(3, w.d * PPS - 2);
-      g.globalAlpha = now || drag?.w === w ? 1 : 0.55;
-      g.fillStyle = now || drag?.w === w ? '#ffd166' : '#8f9ac0';
+      g.globalAlpha = now || S.sel === w ? 1 : 0.55;
+      g.fillStyle = S.sel === w ? '#ffffff' : now ? '#ffd166' : '#8f9ac0';
       g.beginPath();
       g.roundRect(bx, H - BOT + 3, bw, 4, 2);
       g.fill();
@@ -731,9 +731,14 @@ function afterEdit() {
 }
 
 function deleteNote() {
-  if (!S.sel) return status('Click a note first to select it');
+  if (!S.sel) return status('Click a note or a lyric word first to select it');
   pushUndo();
-  S.an.notes = S.an.notes.filter(n => n !== S.sel);
+  if ('midi' in S.sel) S.an.notes = S.an.notes.filter(n => n !== S.sel);
+  else { // a lyric word: the word after it takes over a line start
+    const words = S.an.words, i = words.indexOf(S.sel);
+    if (S.sel.nl && words[i + 1]) words[i + 1].nl = true;
+    words.splice(i, 1);
+  }
   S.sel = null;
   afterEdit();
 }
@@ -809,6 +814,7 @@ cv.addEventListener('pointermove', e => {
       beep(drag.midi);
     }
     if (drag.n) { S.sel = drag.n; drag.o = { ...drag.n }; }
+    if (drag.w) S.sel = drag.w;
     if (drag.kind === 'wordEnd') {
       const next = S.an.words[S.an.words.indexOf(drag.w) + 1];
       drag.o = { d: drag.w.d, max: Math.max(drag.w.d, (next ? next.t : dur) - drag.w.t) }; // up to where the next word starts
@@ -855,6 +861,7 @@ cv.addEventListener('pointerup', e => {
   const a = d.t0, b = rollTime(e);
   if (e.shiftKey && Math.abs(b - a) > 0.2) setLoop([clamp(Math.min(a, b), 0, S.an.duration), clamp(Math.max(a, b), 0, S.an.duration)]);
   else if (d.n) { S.sel = d.n; beep(d.n.midi); } // a click on a note selects it
+  else if (d.w) S.sel = d.w; // and so does a click on a lyric word
   else if (!d.kind.startsWith('word')) { S.sel = null; seek(a); }
 });
 cv.addEventListener('pointercancel', () => { drag = null; });
