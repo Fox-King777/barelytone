@@ -1,6 +1,7 @@
 """Local web server: song library, processing jobs, stem rendering."""
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -17,7 +18,7 @@ from pydantic import BaseModel, Field
 from . import pipeline
 
 ROOT = Path(__file__).resolve().parent.parent
-LIB = ROOT / "library"
+LIB = Path(os.environ.get("BARELYTONE_LIBRARY") or ROOT / "library")  # the variable is for trying things on a copy
 LIB.mkdir(exist_ok=True)
 
 app = FastAPI(title="Barelytone")

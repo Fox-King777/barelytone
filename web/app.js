@@ -862,8 +862,56 @@ cv.addEventListener('pointerup', e => {
   if (e.shiftKey && Math.abs(b - a) > 0.2) setLoop([clamp(Math.min(a, b), 0, S.an.duration), clamp(Math.max(a, b), 0, S.an.duration)]);
   else if (d.n) { S.sel = d.n; beep(d.n.midi); } // a click on a note selects it
   else if (d.w) S.sel = d.w; // and so does a click on a lyric word
-  else if (!d.kind.startsWith('word')) { S.sel = null; seek(a); }
+  else if (!d.kind.startsWith('word') && !(S.edit && d.y0 >= cv.clientHeight - BOT)) { S.sel = null; seek(a); } // the lyric strip stays put for a double-click
 });
+
+// double-click in the lyric strip: type new words into the gap, or retype the word under the pointer
+const wordBox = Object.assign(document.createElement('input'), { id: 'wordBox', hidden: true, autocomplete: 'off', spellcheck: false });
+wordBox.setAttribute('aria-label', 'Lyric word');
+document.body.append(wordBox);
+let boxTarget = null; // { w } to retype a word, { t } to add words at a time
+cv.addEventListener('dblclick', e => {
+  if (!S.an || !S.edit || e.offsetY < cv.clientHeight - BOT) return;
+  const G = geom(currentPos()), h = hit(e, G);
+  if (S.playing) stop();
+  boxTarget = h.w ? { w: h.w } : { t: G.T(e.offsetX) };
+  wordBox.value = h.w?.w ?? '';
+  wordBox.placeholder = h.w ? '' : 'new word(s)';
+  const box = cv.getBoundingClientRect();
+  Object.assign(wordBox.style, { left: `${clamp(e.clientX - 10, box.left, box.right - 150)}px`, top: `${box.bottom - BOT + 2}px` });
+  wordBox.hidden = false;
+  wordBox.focus();
+  wordBox.select();
+});
+
+function closeWordBox(apply) {
+  const target = boxTarget, typed = wordBox.value.trim().split(/\s+/).filter(Boolean);
+  boxTarget = null;
+  wordBox.hidden = true;
+  if (!target || !apply || !typed.length || (typed.length === 1 && typed[0] === target.w?.w)) return;
+  const words = S.an.words, old = target.w;
+  let i, start, room;
+  if (old) { // the typed words share the old word's time
+    [i, start, room] = [words.indexOf(old), old.t, old.d];
+  } else { // new words go between their neighbours, about 0.3 s each when there is room
+    i = words.findIndex(w => w.t > target.t);
+    if (i < 0) i = words.length;
+    start = Math.max(target.t, i ? words[i - 1].t + 0.02 : 0);
+    room = Math.min((words[i] ? words[i].t - 0.02 : S.an.duration) - start, 0.3 * typed.length);
+    if (room < 0.02 * typed.length) return status('No room for a word here — move its neighbours apart first');
+  }
+  pushUndo();
+  const step = room / typed.length;
+  const added = typed.map((w, k) => ({ t: start + k * step, d: Math.max(0.05, step * (old ? 1 : 0.9)), w, ...(k === 0 && (old ? old.nl : i === 0) ? { nl: true } : {}) }));
+  words.splice(i, old ? 1 : 0, ...added);
+  S.sel = added[0];
+  afterEdit();
+}
+wordBox.addEventListener('keydown', e => {
+  if (e.code === 'Enter') closeWordBox(true);
+  if (e.code === 'Escape') closeWordBox(false);
+});
+wordBox.addEventListener('blur', () => closeWordBox(true));
 cv.addEventListener('pointercancel', () => { drag = null; });
 
 // The line being sung, large above the roll, with the next one underneath.
