@@ -27,6 +27,7 @@ LYRICS_MIN_MATCH = 0.2
 # singing); the aligner then places the word within ANCHOR_SLACK seconds of that, on the sound itself.
 ANCHOR_SLACK = 1.0
 UNHEARD = -5.0  # a word the aligner scores below this was not heard by it: keep the rough position
+STRETCHED = 0.6  # a word speech recognition makes longer than this probably has silence in front
 
 
 def convert(upload: Path, out: Path):
@@ -212,7 +213,9 @@ def time_lyrics(d: Path, text: str, heard: list, notes: list, synced: str = "", 
     lines = lyric_lines(text)
     rough, match, exact = align_lyrics(heard, text, detail=True)
     if rough:
-        windows = [(w["t"] - ANCHOR_SLACK, w["t"] + ANCHOR_SLACK) if ok else None for w, ok in zip(rough, exact)]
+        # Speech recognition stretches the first word after a pause back over the silence (its end is
+        # right, its start early), so the word may be anywhere in the span it was given.
+        windows = [(w["t"] - ANCHOR_SLACK, max(w["t"] + ANCHOR_SLACK, w["t"] + w["d"])) if ok else None for w, ok in zip(rough, exact)]
     else:
         match, windows = None, synced and lrc_windows(synced, lines)
     emission = lyric_emission(d) if lines else None
@@ -224,6 +227,8 @@ def time_lyrics(d: Path, text: str, heard: list, notes: list, synced: str = "", 
     for i, fit in enumerate(word_fits):
         if rough and exact[i] and fit < UNHEARD:
             words[i] = rough[i]
+            if words[i]["d"] > STRETCHED:  # a stretched word: it is sung at the end of its span
+                words[i].update(t=round(words[i]["t"] + words[i]["d"] - 0.35, 3), d=0.35)
         words[i]["t"] = floor = round(max(words[i]["t"], floor), 3)  # words keep their order
         floor += 0.02
     return snap_to_onsets(words, [n["t"] for n in notes]), match
