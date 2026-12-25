@@ -458,7 +458,9 @@ $('fixLyrics').onclick = () => {
   describeLyrics();
   $('lyricsQuery').value = S.song.title.replace(/[([{].*?[)\]}]/g, ' ').replace(/\s+/g, ' ').trim();
   $('lyricsResults').replaceChildren();
-  $('lyricsText').value = '';
+  // the lyrics in use, ready to correct; applying them again re-times them to the recording
+  const known = (S.an.lyrics?.source ?? 'heard') !== 'heard';
+  $('lyricsText').value = known ? S.an.words.map((w, i) => (i ? (w.nl ? '\n' : ' ') : '') + w.w).join('') : '';
   dlg.showModal();
 };
 $('lyricsClose').onclick = () => dlg.close();
@@ -483,6 +485,7 @@ $('lyricsSearch').addEventListener('submit', async e => {
 });
 
 async function applyLyrics(text) {
+  $('lyricsNow').textContent = 'Timing the lyrics to the recording… (the first time takes longer)';
   const r = await fetch(`/api/songs/${S.song.id}/lyrics`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) { $('lyricsNow').textContent = typeof body.detail === 'string' ? body.detail : 'Could not use these lyrics'; return; }

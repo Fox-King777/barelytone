@@ -8,7 +8,10 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .analysis import beat_grid, align_lyrics, chords_from_chroma, estimate_key, f0_to_notes, lyrics_from_lrc, tuning_offset
+from .analysis import (
+    align_lyrics, beat_grid, chords_from_chroma, estimate_key, f0_to_notes, force_align_lyrics, lrc_windows,
+    lyric_lines, lyrics_from_lrc, snap_to_onsets, tuning_offset,
+)
 
 STEMS = ["lead", "backing", "drums", "bass", "other"]
 MODELS = Path.home() / ".cache" / "barelytone" / "models"
@@ -20,6 +23,10 @@ VERSION = 4  # analysis.json format; see upgrade()
 # Web lyrics are trusted over speech recognition. This floor only throws out search results that are
 # plainly a different song (unrelated lyrics score under 0.1; the right song, even badly heard, 0.5+).
 LYRICS_MIN_MATCH = 0.2
+# Lyric timing. Speech recognition says roughly where each word is (it copes with quiet, breathy
+# singing); the aligner then places the word within ANCHOR_SLACK seconds of that, on the sound itself.
+ANCHOR_SLACK = 1.0
+UNHEARD = -5.0  # a word the aligner scores below this was not heard by it: keep the rough position
 
 
 def convert(upload: Path, out: Path):
@@ -131,12 +138,11 @@ def search_lyrics(query: str, limit: int = 8):
     return found[:limit]
 
 
-def find_lyrics(title: str, heard: list, duration: float):
+def find_lyrics(title: str, heard: list):
     """Real lyrics for a song from the web: the text is trusted as is. What speech recognition
-    heard only picks between the search results, rules out lyrics of a different song, and
-    supplies the word timings; without it, timings come from line-synced lyrics.
+    heard only picks between the search results and rules out lyrics of a different song.
 
-    Returns (words, info), or None when no lyrics for this song were found online.
+    Returns (candidate, info), or None when no lyrics for this song were found online.
     """
     query = " ".join(re.sub(r"[\(\[\{].*?[\)\]\}]", " ", title).replace("-", " ").replace("_", " ").split())
     if not query:
@@ -147,28 +153,93 @@ def find_lyrics(title: str, heard: list, duration: float):
         return None
     info = lambda c, **kw: {"source": c["source"], "title": c["title"], "artist": c["artist"], **kw}  # noqa: E731
     if heard:
-        best = max(((*align_lyrics(heard, c["text"]), c) for c in candidates), key=lambda r: r[1], default=None)
-        if best and best[1] >= LYRICS_MIN_MATCH:
-            return best[0], info(best[2], match=best[1])
+        best = max(((align_lyrics(heard, c["text"])[1], c) for c in candidates), key=lambda r: r[0], default=None)
+        if best and best[0] >= LYRICS_MIN_MATCH:
+            return best[1], info(best[1])
         return None
     for c in candidates:  # nothing was heard to compare with: take the first result that carries timings
-        words = lyrics_from_lrc(c["synced"], duration)
-        if words:
-            return words, info(c)
+        if lyrics_from_lrc(c["synced"], 0):
+            return {**c, "text": "\n".join(re.sub(r"^\s*\[[\d:.]+\]", "", line) for line in c["synced"].splitlines())}, info(c)
     return None
 
 
+def lyric_emission(d: Path):
+    """What the alignment model hears in the lead vocal: (frames x letters log-probabilities,
+    {letter: column}, seconds per frame). Kept in alignment.npz so re-timing lyrics is instant.
+    None when the model cannot be run here."""
+    cache = d / "alignment.npz"
+    if not cache.exists():
+        try:
+            import librosa
+            import torch
+            import torchaudio
+
+            bundle = torchaudio.pipelines.MMS_FA  # 1.2 GB, downloaded on first use
+            model = bundle.get_model(with_star=False).eval()
+            y, _ = librosa.load(d / "stems" / "lead.flac", sr=bundle.sample_rate)
+            chunk = 30 * bundle.sample_rate
+
+            def run(device):
+                model.to(device)
+                with torch.inference_mode():
+                    return np.concatenate([
+                        torch.log_softmax(model(torch.from_numpy(y[i:i + chunk])[None].to(device))[0][0], -1).cpu().numpy()
+                        for i in range(0, len(y), chunk) if len(y) - i >= 400
+                    ])
+
+            try:
+                emission = run("mps" if torch.backends.mps.is_available() else "cpu")
+            except RuntimeError:  # an operation the GPU backend lacks
+                emission = run("cpu")
+        except Exception:  # torchaudio missing, model download failed, empty stem
+            logging.getLogger(__name__).exception("Lyric alignment model unavailable")
+            return None
+        tmp = d / "alignment.tmp.npz"
+        np.savez_compressed(
+            tmp, emission=emission.astype(np.float16), labels=np.array(bundle.get_labels(star=None)),
+            frame_s=len(y) / bundle.sample_rate / len(emission),
+        )
+        tmp.replace(cache)
+    z = np.load(cache)
+    return z["emission"].astype(np.float32), {c: i for i, c in enumerate(z["labels"].tolist()) if i}, float(z["frame_s"])
+
+
+def time_lyrics(d: Path, text: str, heard: list, notes: list, synced: str = "", duration: float = 0):
+    """Word timings for lyrics whose text is known: forced alignment against the lead vocal, kept
+    near where speech recognition heard each word (or inside its line's slot, for line-synced
+    lyrics), then snapped to note starts. Returns (words, match): match (0..1, None when nothing
+    was heard) is how much of the text speech recognition heard as written."""
+    lines = lyric_lines(text)
+    rough, match, exact = align_lyrics(heard, text, detail=True)
+    if rough:
+        windows = [(w["t"] - ANCHOR_SLACK, w["t"] + ANCHOR_SLACK) if ok else None for w, ok in zip(rough, exact)]
+    else:
+        match, windows = None, synced and lrc_windows(synced, lines)
+    emission = lyric_emission(d) if lines else None
+    fitted = emission and force_align_lyrics(emission[0], emission[2], lines, emission[1], windows or None)
+    if not fitted:  # no aligner here, or a script it cannot spell: the rough positions are all there is
+        return rough or lyrics_from_lrc(synced, duration), match
+    words, _, word_fits = fitted
+    floor = 0.0
+    for i, fit in enumerate(word_fits):
+        if rough and exact[i] and fit < UNHEARD:
+            words[i] = rough[i]
+        words[i]["t"] = floor = round(max(words[i]["t"], floor), 3)  # words keep their order
+        floor += 0.02
+    return snap_to_onsets(words, [n["t"] for n in notes]), match
+
+
 def set_lyrics(d: Path, text: str):
-    """Replace a song's lyrics with the given text (timed against the transcription); empty text
-    goes back to the transcription itself. Returns the updated analysis."""
+    """Replace a song's lyrics with the given text, timed to the recording; empty text goes back
+    to what speech recognition heard. Returns the updated analysis."""
     p = d / "analysis.json"
     analysis = json.loads(p.read_text())
     heard = analysis.get("heard", analysis["words"])
     if text.strip():
-        words, match = align_lyrics(heard, text)
+        words, match = time_lyrics(d, text, heard, analysis["notes"])
         if not words:
-            raise ValueError("There is no transcription to time these lyrics against" if not heard else "No lyrics found in that text")
-        analysis.update(words=words, heard=heard, lyrics={"source": "pasted", "match": match})
+            raise ValueError("No lyrics found in that text" if not lyric_lines(text) else "These lyrics could not be timed to the recording")
+        analysis.update(words=words, heard=heard, lyrics={"source": "pasted", **({} if match is None else {"match": match})})
     else:
         analysis.update(words=heard, heard=heard, lyrics={"source": "heard"})
     _write_json(p, analysis)
@@ -223,18 +294,21 @@ def analyze(d: Path, step):
     analysis = {"v": VERSION, "duration": round(len(y) / SR, 3), **transcribe_notes(y)}
     step("Listening to the words")
     heard = transcribe_lyrics(y)
-    step("Looking up the lyrics online")
-    analysis.update(_lyrics(d, heard, analysis["duration"]))
+    step("Looking up the lyrics and timing them")
+    analysis.update(_lyrics(d, heard, analysis["duration"], analysis["notes"]))
     step("Detecting chords")
     analysis["chords"], analysis["key"] = detect_chords(d / "stems")
     _write_json(d / "analysis.json", analysis)
 
 
-def _lyrics(d: Path, heard: list, duration: float) -> dict:
+def _lyrics(d: Path, heard: list, duration: float, notes: list) -> dict:
     """Lyrics from the web when they exist; what speech recognition heard is the fallback."""
-    found = find_lyrics(json.loads((d / "meta.json").read_text()).get("title", ""), heard, duration)
-    words, info = found or (heard, {"source": "heard"})
-    return {"words": words, "heard": heard, "lyrics": info}
+    found = find_lyrics(json.loads((d / "meta.json").read_text()).get("title", ""), heard)
+    if found:
+        words, match = time_lyrics(d, found[0]["text"], heard, notes, found[0]["synced"], duration)
+        if words:
+            return {"words": words, "heard": heard, "lyrics": {**found[1], **({} if match is None else {"match": match})}}
+    return {"words": heard, "heard": heard, "lyrics": {"source": "heard"}}
 
 
 def save_edits(d: Path, notes: list | None, words: list | None):
@@ -273,7 +347,7 @@ def upgrade(d: Path):
         analysis["heard"] = analysis["words"]
     if analysis.get("v", 1) < 4 and analysis.get("lyrics", {}).get("source", "heard") == "heard":
         # v4: web lyrics come first (two services, low bar); only a failed lookup keeps the transcription
-        analysis.update(_lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"]))
+        analysis.update(_lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"], analysis["notes"]))
     if analysis.get("v", 1) < VERSION:
         analysis["v"] = VERSION
         _write_json(p, analysis)

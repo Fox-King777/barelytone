@@ -18,7 +18,7 @@ The first song downloads about 2 GB of models to `~/.cache/barelytone` and `~/.c
 
 - **Stems and mixer**: lead vocal, backing vocals, drums, bass, instruments, each with mute, solo and volume.
 - **Piano roll**: vocal notes labelled with scientific pitch names (F2, C4), the singer's pitch curve behind them, lyrics underneath and chords on top, all on one time axis.
-- **Lyrics**: the line being sung is shown large above the roll, word by word, with the next line under it. The real lyrics are looked up online (lrclib.net and lyrics.ovh) by song title and used as they are; speech recognition only supplies the timing, and is shown itself only as the fallback when no lyrics are found. **Fix lyrics** lets you search by title and artist or paste the lyrics yourself.
+- **Lyrics**: the line being sung is shown large above the roll, word by word, with the next line under it. The real lyrics are looked up online (lrclib.net and lyrics.ovh) by song title and used as they are, then timed to the recording word by word (see below). What speech recognition heard is shown only as the fallback when no lyrics are found. **Fix lyrics** lets you search by title and artist, or paste or correct the lyrics yourself; applying them re-times them, which replaces any timing you dragged by hand.
 - **Chords and key**: major, minor, 7, maj7, m7, sus2, sus4 and dim chords, plus the song's key; both follow the transposition and are spelled with flats in flat keys.
 - **Live pitch**: your voice is drawn over the target line, green when it matches the note in the right octave, yellow when it does not.
 - **Key**: shift the whole song by semitones or octaves without changing tempo. **Target octave** moves only the notes and guide melody, for singing a song an octave away from the original singer.
@@ -37,7 +37,8 @@ Keys: space plays and pauses (wherever the focus is), left and right arrows seek
 | Download | `yt-dlp` (YouTube links; Spotify is not supported because its audio is DRM-protected) |
 | Stems | `audio-separator`: `htdemucs` for vocals/drums/bass/other, then a karaoke Mel-Roformer model to split lead from backing vocals |
 | Notes | `librosa.pyin` pitch track on the lead vocal, cut into notes by a Viterbi decoder over semitones (vibrato and slides do not fragment), split at vocal onsets, relative to the recording's own tuning (`barelytone/analysis.py`) |
-| Lyrics | `mlx-whisper` word timestamps on the lead vocal (Apple Silicon only; elsewhere songs load without lyrics); real lyrics from lrclib.net / lyrics.ovh or pasted text replace them, aligned to those words so the timing still comes from the recording (without speech recognition, timings come from line-synced lyrics) |
+| Lyrics text | Real lyrics from lrclib.net / lyrics.ovh, or pasted text. `mlx-whisper` on the lead vocal (Apple Silicon only) picks between search results, rejects lyrics of a different song, and is the text of last resort |
+| Lyrics timing | Forced alignment: torchaudio's `MMS_FA` model scores every letter against the lead vocal and each word is placed where its letters sound. Each word is kept within a second of where `mlx-whisper` heard it (or inside its line's slot, for line-synced lyrics), because the aligner hears nothing in very soft passages; word starts are then snapped to the nearest note start |
 | Chords | beat-synced chroma of the instrument stem matched against chord templates, with the bass stem voting for the root and Viterbi smoothing; key by Krumhansl-Schmuckler profiles |
 | Key and speed | Rubber Band via `pedalboard`, rendered on the server per stem and cached in `library/<id>/renders/` |
 
@@ -54,5 +55,7 @@ node --test web/pitch.test.js
 
 - The first time you use a new key or speed for a song it takes about 15 seconds to render; after that it is cached. Each cached variant is roughly 80 MB.
 - Lyrics and chords are machine transcriptions and will have mistakes. Chords have no slash chords, 9ths or augmented chords. Songs processed by an older version are re-analysed the first time they are opened (about a minute).
+- Lyric timing downloads a 1.2 GB alignment model the first time a song with known lyrics is processed. It spells words in a-z only, so lyrics in other scripts fall back to the speech-recognition timings (or line timestamps). Lyrics that do not match what is sung (a chorus written once but sung three times, a skipped verse) will be mistimed around the difference; drag those words in edit mode.
+- Songs processed before forced alignment keep their old lyric timing until you open **Fix lyrics** and press **Use these lyrics**.
 - Looking up lyrics sends the song title (the file name or video title) to lrclib.net and lyrics.ovh. Nothing else leaves your machine.
 - Downloading from YouTube is for personal practice use; check that it is allowed where you are.

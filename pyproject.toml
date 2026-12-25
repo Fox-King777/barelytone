@@ -9,6 +9,7 @@ dependencies = [
     "mlx-whisper>=0.4.3 ; sys_platform == 'darwin'",
     "pedalboard>=0.9.26",
     "python-multipart>=0.0.37",
+    "torchaudio>=2.11.1",
     "uvicorn[standard]>=0.58.0",
     "yt-dlp[default]>=2026.12.12",
 ]

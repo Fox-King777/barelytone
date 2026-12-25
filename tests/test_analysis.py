@@ -1,6 +1,9 @@
 import numpy as np
 
-from barelytone.analysis import align_lyrics, beat_grid, chords_from_chroma, estimate_key, f0_to_notes, lyrics_from_lrc, tuning_offset
+from barelytone.analysis import (
+    align_lyrics, beat_grid, chords_from_chroma, ctc_align, estimate_key, f0_to_notes, force_align_lyrics, lrc_windows,
+    lyric_lines, lyrics_from_lrc, snap_to_onsets, tuning_offset,
+)
 
 
 def test_beat_grid_fills_drumless_stretches():
@@ -67,6 +70,58 @@ def test_align_lyrics_rejects_the_wrong_song_and_handles_cjk():
     words, match = align_lyrics([{"w": "月亮代表", "t": 1.0, "d": 2.0}, {"w": "我的心", "t": 3.0, "d": 1.5}], "月亮代表我的心")
     assert [w["w"] for w in words] == list("月亮代表我的心") and match == 1.0
     assert words[1]["t"] == 1.5 and words[4]["t"] == 3.0
+
+
+VOCAB = {c: i + 1 for i, c in enumerate("abcdefghijklmnopqrstuvwxyz'")}  # column 0 is the CTC blank
+
+
+def sung(events, frames):
+    """Fake aligner output: silence, except the given letters at the given frames (3 frames each)."""
+    em = np.full((frames, len(VOCAB) + 1), -8.0)
+    em[:, 0] = -0.01
+    for frame, letter in events:
+        em[frame:frame + 3, 0] = -8.0
+        em[frame:frame + 3, VOCAB[letter]] = -0.01
+    return em
+
+
+def test_ctc_align_places_tokens_where_they_sound():
+    em = sung([(10, "h"), (14, "i"), (40, "y"), (44, "o")], 60)
+    spans, fit = ctc_align(em, [VOCAB[c] for c in "hiyo"])
+    assert [s[0] for s in spans] == [10, 14, 40, 44] and fit > -0.1
+    assert ctc_align(em[:3], [1, 2, 3, 4]) is None  # more tokens than frames
+    # a window keeps a token out of the place it would otherwise take
+    twice = sung([(10, "h"), (40, "h")], 60)
+    assert ctc_align(twice, [VOCAB["h"]])[0][0][0] in (10, 40)
+    assert ctc_align(twice, [VOCAB["h"]], windows=[(30, 59)])[0][0][0] == 40
+
+
+def test_force_align_lyrics_times_words_and_skips_unwritten_singing():
+    # "oh" is sung between the lines but is not in the text; "na na" after the last line is not either
+    em = sung([(10, "h"), (14, "i"), (30, "y"), (34, "o"), (60, "o"), (64, "h"), (90, "g"), (94, "o"), (120, "n"), (124, "a"), (130, "n"), (134, "a")], 150)
+    words, fit, word_fits = force_align_lyrics(em, 0.02, lyric_lines("[Verse]\nHi yo\nGo!"), VOCAB)
+    assert [(w["w"], w["t"]) for w in words] == [("Hi", 0.2), ("yo", 0.6), ("Go!", 1.8)]
+    assert [bool(w.get("nl")) for w in words] == [True, False, True]
+    assert fit > -0.1 and min(word_fits) > -0.1
+    # a word that is not sung there scores badly; one that cannot be spelled is tucked in after its neighbour
+    words, _, word_fits = force_align_lyrics(em, 0.02, [["Hi", "zz", "2", "yo"]], VOCAB)
+    assert word_fits[1] < -5 and words[1]["t"] <= words[2]["t"] <= words[3]["t"] == 0.6
+    assert force_align_lyrics(em, 0.02, lyric_lines("你好 世界"), VOCAB) is None  # not this aligner's alphabet
+    # rough positions that contradict the recording are dropped instead of failing
+    assert force_align_lyrics(em, 0.02, [["Hi"], ["yo"]], VOCAB, windows=[(2.0, 2.5), (0.0, 0.1)])[0][0]["t"] == 0.2
+
+
+def test_snap_to_onsets_moves_only_nearby_words_and_keeps_order():
+    words = [{"t": 1.05, "d": 0.3, "w": "a"}, {"t": 1.08, "d": 0.2, "w": "b"}, {"t": 3.0, "d": 0.2, "w": "c", "nl": True}]
+    out = snap_to_onsets(words, [1.0, 2.5])
+    assert [w["t"] for w in out] == [1.0, 1.08, 3.0] and out[0]["d"] == 0.35 and out[2]["nl"]
+    assert snap_to_onsets(words, []) == words
+
+
+def test_lrc_windows_need_the_same_lines():
+    lines = lyric_lines("Hello there\nWorld")
+    assert lrc_windows("[00:10.00] Hello there\n[00:20.00] World", lines, slack=2) == [(8.0, 22.0), (8.0, 22.0), (18.0, 37.0)]
+    assert lrc_windows("[00:10.00] Hello\n[00:20.00] World", lines) is None
 
 
 def test_lyrics_from_lrc_spreads_words_over_each_line():
