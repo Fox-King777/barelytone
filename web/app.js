@@ -1,4 +1,4 @@
-import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, midiToHz, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
+import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, midiToHz, noteName, notePitch, parseNote, slideTime, transposeChord, useFlats } from './pitch.js';
 
 const $ = id => document.getElementById(id);
 const STEMS = ['lead', 'backing', 'drums', 'bass', 'other'];
@@ -317,7 +317,7 @@ $('loopB').onclick = () => {
 $('loopClear').onclick = () => setLoop(null);
 
 document.addEventListener('keydown', ev => {
-  const e = { code: ev.code, repeat: ev.repeat, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey,
+  const e = { code: ev.code, repeat: ev.repeat, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey, shiftKey: ev.shiftKey,
     target: ev.target instanceof Element ? ev.target : document.body, preventDefault: () => ev.preventDefault() };
   // shortcuts work wherever the focus is, except while typing or in the lyrics dialog
   if (e.target.matches('input:not([type=range]):not([type=file]), textarea, select') || $('lyricsDialog').open) return;
@@ -339,8 +339,10 @@ document.addEventListener('keydown', ev => {
     if ((e.code === 'ArrowUp' || e.code === 'ArrowDown') && 'midi' in S.sel) {
       e.preventDefault();
       pushUndo();
-      S.sel.midi = clamp(S.sel.midi + (e.code === 'ArrowUp' ? 1 : -1), 0, 127);
-      beep(S.sel.midi);
+      const step = e.code === 'ArrowUp' ? 1 : -1;
+      if (e.shiftKey) setSlide(S.sel, (S.sel.slide ?? 0) + step); // Shift: where the note slides in from
+      else S.sel.midi = clamp(S.sel.midi + step, 0, 127);
+      beep(S.sel.midi + (e.shiftKey ? S.sel.slide ?? 0 : 0));
       afterEdit();
     }
   }
@@ -566,10 +568,18 @@ function draw(pos, sungMidi) {
     const m = n.midi + sh, x = X(n.t), w = Math.max(2, n.d * PPS - 1), active = pos >= n.t && pos < n.t + n.d;
     const inRange = m >= rlo && m <= rhi;
     g.fillStyle = inRange ? (active ? '#9cc8ff' : '#4f9cff') : (active ? '#ffc09c' : '#ff8a4f');
-    g.fillRect(x, Y(m) + 1, w, rh - 2);
-    blocks.rect(x, Y(m) + 1, w, rh - 2);
+    const sw = n.slide ? Math.min(w, slideTime(n) * PPS) : 0;
+    if (sw) { // a slide: the block starts on another pitch and ramps to its own
+      const y0 = Y(m + n.slide), y1 = Y(m), ramp = new Path2D();
+      ramp.moveTo(x, y0 + 1); ramp.lineTo(x + sw, y1 + 1); ramp.lineTo(x + sw, y1 + rh - 1); ramp.lineTo(x, y0 + rh - 1);
+      ramp.closePath();
+      g.fill(ramp);
+      blocks.addPath(ramp);
+    }
+    g.fillRect(x + sw, Y(m) + 1, w - sw, rh - 2);
+    blocks.rect(x + sw, Y(m) + 1, w - sw, rh - 2);
     shown.push([n, m, x, w]);
-    if (n === S.sel) { g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.strokeRect(x - 1, Y(m), w + 2, rh); }
+    if (n === S.sel) { g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.strokeRect(x - 1 + sw, Y(m), w + 2 - sw, rh); }
   }
 
   // the original singer's pitch curve, on top: bright on the background, dark where it crosses a note block
@@ -730,6 +740,11 @@ function afterEdit() {
   }, 500);
 }
 
+function setSlide(n, semis) {
+  n.slide = clamp(semis, -12, 12);
+  if (!n.slide) delete n.slide;
+}
+
 function deleteNote() {
   if (!S.sel) return status('Click a note or a lyric word first to select it');
   pushUndo();
@@ -836,6 +851,9 @@ cv.addEventListener('pointermove', e => {
   } else if (drag.kind === 'left') {
     n.t = clamp(o.t + dt, 0, o.t + o.d - 0.05);
     n.d = o.t + o.d - n.t;
+    // pulling the left end up or down makes the note slide in from that pitch
+    const rows = -dy / geom(S.pos).rh, slide = clamp((o.slide ?? 0) + (Math.abs(rows) < 0.75 ? 0 : Math.round(rows)), -12, 12);
+    if (slide !== (n.slide ?? 0)) { setSlide(n, slide); beep(n.midi + slide); }
   } else if (drag.kind === 'right') {
     n.d = clamp(o.d + dt, 0.05, dur - o.t);
   } else if (drag.kind === 'draw') {
@@ -961,7 +979,7 @@ function frame() {
 
   if (S.an) {
     const n = S.playing ? noteAt(pos) : null;
-    if (n) guideOsc.frequency.setValueAtTime(midiToHz(n.midi + shift() + S.tune), ctx.currentTime);
+    if (n) guideOsc.frequency.setValueAtTime(midiToHz(notePitch(n, pos) + shift() + S.tune), ctx.currentTime);
     if (n && n !== S.guideNote) guideEnv.gain.setValueAtTime(0.05, ctx.currentTime); // re-strike, so repeated notes are heard as separate
     S.guideNote = n;
     guideEnv.gain.setTargetAtTime(n ? 0.3 : 0, ctx.currentTime, 0.015);

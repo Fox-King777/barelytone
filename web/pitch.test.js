@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
+import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, noteName, notePitch, parseNote, slideTime, transposeChord, useFlats } from './pitch.js';
+
+test('a note with a slide glides from its start pitch to its own', () => {
+  const plain = { t: 1, d: 1, midi: 60 }, scoop = { t: 1, d: 1, midi: 60, slide: -2 }, short = { t: 1, d: 0.1, midi: 60, slide: 3 };
+  assert.equal(notePitch(plain, 1.05), 60);
+  assert.equal(notePitch(scoop, 1), 58);
+  assert.equal(notePitch(scoop, 1.1), 59); // halfway through the 0.2 s slide
+  assert.equal(notePitch(scoop, 1.5), 60);
+  assert.equal(slideTime(short), 0.05); // never more than half the note
+  assert.ok(Math.abs(notePitch(short, 1.025) - 61.5) < 1e-9);
+});
 
 // A voice-like tone: fundamental plus stronger harmonics, the case that causes octave errors.
 function tone(hz, sr = 48000, n = 2048) {
