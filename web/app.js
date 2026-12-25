@@ -633,7 +633,16 @@ function draw(pos, sungMidi) {
     g.fillText(w.w, x, H - BOT / 2);
     lastEnd = x + g.measureText(w.w).width;
     S.wordRects.push({ w, x, width: lastEnd - x });
-    if (S.edit) { g.fillStyle = '#ffd166'; g.fillRect(X(w.t), H - BOT, 1.5, 6); } // its exact start time
+    if (S.edit) { // a slim bar for how long the word lasts: its left end is the start time, the right end can be dragged
+      const bx = X(w.t), bw = Math.max(3, w.d * PPS - 2);
+      g.globalAlpha = now || drag?.w === w ? 1 : 0.55;
+      g.fillStyle = now || drag?.w === w ? '#ffd166' : '#8f9ac0';
+      g.beginPath();
+      g.roundRect(bx, H - BOT + 3, bw, 4, 2);
+      g.fill();
+      g.globalAlpha = 1;
+      S.wordRects.at(-1).bar = [bx, bx + bw];
+    }
   }
 
   // pitch labels gutter
@@ -754,7 +763,14 @@ const EDGE = 6; // px from a note's end that grabs the end instead of the whole 
 function hit(e, G) {
   const x = e.offsetX, y = e.offsetY;
   if (y >= G.H - BOT) {
-    const r = (S.wordRects ?? []).findLast(r => x >= r.x - 3 && x <= r.x + r.width + 3);
+    const rects = S.wordRects ?? [];
+    if (y < G.H - BOT + 11) { // on the duration bars: the right end changes the length, the rest moves the word
+      const end = rects.findLast(r => r.bar && Math.abs(x - r.bar[1]) <= EDGE && x > r.bar[0] + 1);
+      if (end) return { kind: 'wordEnd', w: end.w };
+      const bar = rects.findLast(r => r.bar && x >= r.bar[0] - 2 && x <= r.bar[1]);
+      if (bar) return { kind: 'word', w: bar.w };
+    }
+    const r = rects.findLast(r => x >= r.x - 3 && x <= r.x + r.width + 3);
     return r ? { kind: 'word', w: r.w } : { kind: 'none' };
   }
   if (y < TOP || x < GUT) return { kind: 'none' };
@@ -777,7 +793,7 @@ cv.addEventListener('pointerdown', e => {
 cv.addEventListener('pointermove', e => {
   if (!S.an) return;
   if (!drag) { // show what a drag would grab
-    if (S.edit) cv.style.cursor = { left: 'ew-resize', right: 'ew-resize', move: 'grab', word: 'ew-resize', draw: 'crosshair' }[hit(e, geom(currentPos())).kind] ?? 'default';
+    if (S.edit) cv.style.cursor = { left: 'ew-resize', right: 'ew-resize', move: 'grab', word: 'grab', wordEnd: 'ew-resize', draw: 'crosshair' }[hit(e, geom(currentPos())).kind] ?? 'default';
     return;
   }
   if (drag.kind === 'none') return;
@@ -793,6 +809,10 @@ cv.addEventListener('pointermove', e => {
       beep(drag.midi);
     }
     if (drag.n) { S.sel = drag.n; drag.o = { ...drag.n }; }
+    if (drag.kind === 'wordEnd') {
+      const next = S.an.words[S.an.words.indexOf(drag.w) + 1];
+      drag.o = { d: drag.w.d, max: Math.max(drag.w.d, (next ? next.t : dur) - drag.w.t) }; // up to where the next word starts
+    }
     if (drag.kind === 'word') {
       const words = S.an.words, line = S.lines.find(l => l.words.includes(drag.w));
       drag.group = drag.whole ? line.words : [drag.w]; // Option/Alt-drag moves the whole line
@@ -819,6 +839,8 @@ cv.addEventListener('pointermove', e => {
   } else if (drag.kind === 'word') {
     const s = clamp(dt, Math.min(drag.min, 0), Math.max(drag.max, 0));
     drag.group.forEach((w, i) => { w.t = o[i] + s; });
+  } else if (drag.kind === 'wordEnd') {
+    drag.w.d = clamp(o.d + dt, 0.05, o.max);
   }
 });
 
@@ -833,7 +855,7 @@ cv.addEventListener('pointerup', e => {
   const a = d.t0, b = rollTime(e);
   if (e.shiftKey && Math.abs(b - a) > 0.2) setLoop([clamp(Math.min(a, b), 0, S.an.duration), clamp(Math.max(a, b), 0, S.an.duration)]);
   else if (d.n) { S.sel = d.n; beep(d.n.midi); } // a click on a note selects it
-  else if (d.kind !== 'word') { S.sel = null; seek(a); }
+  else if (!d.kind.startsWith('word')) { S.sel = null; seek(a); }
 });
 cv.addEventListener('pointercancel', () => { drag = null; });
 
