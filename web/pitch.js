@@ -47,17 +47,6 @@ export function lyricLines(words, gap = 0.8, max = 10) {
 
 // After a note was moved, resized or drawn by hand: it wins, and the notes it now overlaps are
 // trimmed to make room (or dropped when less than minDur would be left). Returns notes sorted by time.
-// A note may slide in: `slide` is how many semitones above (+) or below (-) its pitch it starts,
-// gliding to the pitch over the first part of the note.
-export const slideTime = n => Math.min(0.2, n.d / 2);
-
-// The pitch (float MIDI) a note asks for at time t.
-export function notePitch(n, t) {
-  if (!n.slide) return n.midi;
-  const k = Math.min(1, Math.max(0, (t - n.t) / slideTime(n)));
-  return n.midi + n.slide * (1 - k);
-}
-
 export function fitNote(notes, edited, minDur = 0.05) {
   const a = edited.t, b = edited.t + edited.d, out = [edited];
   for (const n of notes) {

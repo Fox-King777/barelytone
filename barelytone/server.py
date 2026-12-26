@@ -149,7 +149,6 @@ class Note(BaseModel):
     t: float = Field(ge=0)
     d: float = Field(gt=0)
     midi: int = Field(ge=0, le=127)
-    slide: int | None = Field(None, ge=-12, le=12)  # semitones above/below its pitch the note slides in from
 
 
 class Word(BaseModel):
@@ -172,7 +171,7 @@ def save_edits(sid: str, body: Edits):
     with upgrade_lock:
         pipeline.save_edits(
             d,
-            None if body.notes is None else [n.model_dump(exclude_none=True) for n in body.notes],
+            None if body.notes is None else [n.model_dump() for n in body.notes],
             None if body.words is None else [w.model_dump(exclude_none=True) for w in body.words],
         )
     return {"ok": True}
