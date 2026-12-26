@@ -1,4 +1,5 @@
 import { bestShift, detectPitch, fitNote, hzToMidi, keyName, lyricLines, midiToHz, noteName, parseNote, transposeChord, useFlats } from './pitch.js';
+import { DEFAULT_THEME, THEME_NAMES, getTheme, glintState, liveTargetMidi, noteSweepFraction, pitchState } from './themes.js';
 
 const $ = id => document.getElementById(id);
 const STEMS = ['lead', 'backing', 'drums', 'bass', 'other'];
@@ -9,14 +10,77 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const store = (k, fallback) => { try { return localStorage.getItem(k) ?? fallback; } catch { return fallback; } };
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode: settings just don't persist */ } };
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const ctx = new AudioContext();
 const S = {
   song: null, an: null, semis: 0, octave: 0, speed: 1,
   pos: 0, playing: false, t0: 0, p0: 0, sources: [],
   loop: null, pendingA: null, recording: false, sung: null,
+  theme: DEFAULT_THEME, activeWordIdx: -1, activeNote: null, onset: null, cursorMidi: null,
   range: [parseNote(store('lo', 'F2')) ?? 41, parseNote(store('hi', 'D4')) ?? 62],
 };
+
+// ---------- theme, drawers, popovers & help ----------
+function applyTheme(name) {
+  const valid = THEME_NAMES.includes(name) ? name : DEFAULT_THEME;
+  S.theme = valid;
+  document.documentElement.dataset.theme = valid;
+  document.querySelectorAll('[data-theme-choice]').forEach(b => {
+    b.setAttribute('aria-pressed', b.dataset.themeChoice === valid);
+  });
+  save('theme', valid);
+}
+document.querySelectorAll('[data-theme-choice]').forEach(b => {
+  b.onclick = () => applyTheme(b.dataset.themeChoice);
+});
+applyTheme(store('theme', DEFAULT_THEME));
+
+function setLibraryOpen(open, persist = true) {
+  $('libraryDrawer').classList.toggle('collapsed', !open);
+  $('libraryDrawer').inert = !open;
+  $('libraryToggle').setAttribute('aria-expanded', open);
+  $('libraryToggle').setAttribute('aria-pressed', open);
+  if (persist) save('ui:library', open ? '1' : '0');
+}
+$('libraryToggle').onclick = () => setLibraryOpen($('libraryDrawer').classList.contains('collapsed'));
+{
+  const saved = store('ui:library', null);
+  const startOpen = saved != null ? saved === '1' : !location.hash.slice(1);
+  setLibraryOpen(startOpen, false);
+}
+
+function setMixerOpen(open, persist = true) {
+  $('mixerDrawer').classList.toggle('collapsed', !open);
+  $('mixerDrawer').inert = !open;
+  $('mixerToggle').setAttribute('aria-expanded', open);
+  $('mixerToggle').setAttribute('aria-pressed', open);
+  $('mixerToggle').textContent = open ? 'Mixer ▴' : 'Mixer ▾';
+  if (persist) save('ui:mixer', open ? '1' : '0');
+}
+$('mixerToggle').onclick = () => setMixerOpen($('mixerDrawer').classList.contains('collapsed'));
+setMixerOpen(store('ui:mixer', '0') === '1', false);
+
+function setSetupOpen(open) {
+  $('setupPopover').hidden = !open;
+  $('setupToggle').setAttribute('aria-expanded', open);
+  $('setupToggle').setAttribute('aria-pressed', open);
+}
+$('setupToggle').onclick = e => { e.stopPropagation(); setSetupOpen($('setupPopover').hidden); };
+document.addEventListener('pointerdown', e => {
+  if (!$('setupPopover').hidden && !$('setupPopover').contains(e.target) && !$('setupToggle').contains(e.target)) setSetupOpen(false);
+});
+
+const helpDlg = $('helpDialog');
+function openHelp(sectionId) {
+  setSetupOpen(false);
+  if (!helpDlg.open) helpDlg.showModal();
+  if (sectionId) $(sectionId)?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+}
+$('helpToggle').onclick = () => (helpDlg.open ? helpDlg.close() : openHelp());
+$('helpClose').onclick = () => helpDlg.close();
+helpDlg.addEventListener('click', e => { if (e.target === helpDlg) helpDlg.close(); });
+$('editTips').onclick = () => openHelp('helpEditSection');
 
 // ---------- mixer ----------
 const ch = {};
@@ -61,6 +125,7 @@ guideOsc.start();
 let pollTimer;
 async function refresh() {
   const songs = await (await fetch('/api/songs')).json();
+  $('songCount').textContent = `${songs.length} ${songs.length === 1 ? 'song' : 'songs'}`;
   $('songs').replaceChildren(...songs.map(song => {
     const li = document.createElement('li');
     const open = document.createElement('button');
@@ -95,7 +160,12 @@ async function refresh() {
   if (songs.some(s => s.status === 'processing')) pollTimer = setTimeout(refresh, 2000);
 }
 
-const status = msg => { $('status').textContent = msg; };
+const status = (msg, opts = {}) => {
+  $('status').textContent = msg;
+  $('statusBar').hidden = !msg;
+  $('statusBar').dataset.severity = opts.error ? 'error' : 'info';
+};
+$('statusDismiss').onclick = () => status('');
 
 async function addSong(field, value) {
   const body = new FormData();
@@ -104,7 +174,7 @@ async function addSong(field, value) {
   const r = await fetch('/api/songs', { method: 'POST', body });
   const meta = await r.json().catch(() => ({}));
   $('add').reset();
-  if (!r.ok) return status(typeof meta.detail === 'string' ? meta.detail : 'Could not add the song');
+  if (!r.ok) return status(typeof meta.detail === 'string' ? meta.detail : 'Could not add the song', { error: true });
   status(meta.status === 'ready' ? '' : 'Processing — a new song takes about five minutes; it opens by itself when ready');
   S.autoOpen = meta.id;
   refresh();
@@ -134,13 +204,14 @@ async function loadSong(song) {
   status('Loading…');
   const slow = setTimeout(() => status('Updating this song to the latest analysis — about a minute, only this once…'), 3000);
   const r = await fetch(`/api/songs/${song.id}/analysis`).finally(() => clearTimeout(slow));
-  if (!r.ok) return status('Could not open this song');
+  if (!r.ok) return status('Could not open this song', { error: true });
   const an = await r.json();
   const midis = an.notes.map(n => n.midi);
   let saved = {}; // key, target octave and speed are remembered per song
   try { saved = JSON.parse(store(`song:${song.id}`, '{}')) || {}; } catch { /* start from defaults */ }
   Object.assign(S, {
     song, an, pos: 0, loop: null, pendingA: null, sel: null, undo: [], lines: lyricLines(an.words), lineIdx: -1, shownLine: undefined,
+    activeWordIdx: -1, activeNote: null, onset: null,
     tune: an.tuning || 0, // semitones the recording sits off concert pitch; notes and your pitch are shown relative to it
     semis: clamp(saved.semis | 0, -12, 12), octave: clamp(saved.octave | 0, -2, 2),
     speed: [...$('speed').options].some(o => +o.value === saved.speed) ? saved.speed : 1,
@@ -154,6 +225,8 @@ async function loadSong(song) {
   $('speed').value = String(S.speed);
   $('seek').max = an.duration;
   $('fixLyrics').hidden = false;
+  syncLoopUi();
+  if (store('ui:library', null) === null) setLibraryOpen(false, false);
   showKey();
   refresh();
   S.note = null;
@@ -182,7 +255,7 @@ async function loadStems() {
     S.note = null;
     if (resume) play();
   } catch (err) {
-    if (S.loadKey === key) status(`Could not load stems (${err.message})`);
+    if (S.loadKey === key) status(`Could not load stems (${err.message})`, { error: true });
   }
 }
 
@@ -221,6 +294,8 @@ function stop() {
   if (!S.playing) return;
   S.pos = Math.min(currentPos(), S.an.duration);
   S.playing = false;
+  S.activeNote = null;
+  S.onset = null;
   S.sources.forEach(s => s.stop());
   S.sources = [];
   guideEnv.gain.setTargetAtTime(0, ctx.currentTime, 0.015);
@@ -232,14 +307,33 @@ function seek(t) {
   if (!S.an) return;
   const resume = S.playing && !S.recording;
   stop();
+  S.activeNote = null;
+  S.onset = null;
   S.pos = clamp(t, 0, S.an.duration);
   if (resume) play();
+}
+
+function syncLoopUi() {
+  $('loopClear').disabled = !S.loop && S.pendingA == null;
 }
 
 function setLoop(loop) {
   S.loop = loop;
   S.pendingA = null;
+  syncLoopUi();
   if (S.playing && !S.recording) seek(currentPos());
+}
+
+function chordAt(t) {
+  const chords = S.an?.chords;
+  if (!chords?.length) return null;
+  let lo = 0, hi = chords.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (chords[mid].t > t) hi = mid - 1; else lo = mid + 1;
+  }
+  const c = chords[hi];
+  return c && t < c.t + c.d ? c : null;
 }
 
 function noteAt(t) {
@@ -308,7 +402,7 @@ function loopLine() {
   seek(S.loop[0]);
 }
 $('loopLine').onclick = loopLine;
-$('loopA').onclick = () => { if (S.an) S.pendingA = currentPos(); };
+$('loopA').onclick = () => { if (S.an) { S.pendingA = currentPos(); syncLoopUi(); } };
 $('loopB').onclick = () => {
   const b = currentPos();
   if (S.pendingA != null && b > S.pendingA + 0.2) setLoop([S.pendingA, b]);
@@ -319,10 +413,26 @@ $('loopClear').onclick = () => setLoop(null);
 document.addEventListener('keydown', ev => {
   const e = { code: ev.code, repeat: ev.repeat, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey, shiftKey: ev.shiftKey,
     target: ev.target instanceof Element ? ev.target : document.body, preventDefault: () => ev.preventDefault() };
-  // shortcuts work wherever the focus is, except while typing or in the lyrics dialog
-  if (e.target.matches('input:not([type=range]):not([type=file]), textarea, select') || $('lyricsDialog').open) return;
+  if ($('lyricsDialog').open) return;
+  if (e.code === 'Escape' && !$('setupPopover').hidden && e.target !== wordBox) {
+    e.preventDefault();
+    setSetupOpen(false);
+    return;
+  }
+  // shortcuts work wherever the focus is, except while typing or in modal dialogs
+  if (e.target.matches('input:not([type=range]):not([type=file]), textarea, select')) return;
+  if (e.code === 'Slash' && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    helpDlg.open ? helpDlg.close() : openHelp();
+    return;
+  }
+  if (helpDlg.open) return;
   if ((e.metaKey || e.ctrlKey) && e.code === 'KeyZ' && S.edit) { e.preventDefault(); undo(); }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === 'Escape') {
+    if (S.an) setLoop(null);
+    return;
+  }
   if (e.code === 'Space') {
     e.preventDefault();
     if (e.target.matches('button, input')) e.target.blur(); // or the key-up would also press that button
@@ -331,9 +441,10 @@ document.addEventListener('keydown', ev => {
   const slider = e.target.matches('input[type=range]'); // sliders use the arrow keys themselves
   if (e.code === 'ArrowLeft' && !slider) seek(currentPos() - 5);
   if (e.code === 'ArrowRight' && !slider) seek(currentPos() + 5);
+  if (e.code === 'KeyB') setLibraryOpen($('libraryDrawer').classList.contains('collapsed'));
+  if (e.code === 'KeyM') setMixerOpen($('mixerDrawer').classList.contains('collapsed'));
   if (e.code === 'KeyL' && S.an) loopLine();
   if (e.code === 'KeyE' && S.an) setEdit(!S.edit);
-  if (e.code === 'Escape' && S.an) setLoop(null);
   if (S.edit && S.sel && !slider) {
     if (e.code === 'Delete' || e.code === 'Backspace') { e.preventDefault(); deleteNote(); }
     if ((e.code === 'ArrowUp' || e.code === 'ArrowDown') && 'midi' in S.sel) {
@@ -353,7 +464,8 @@ for (const [id, i] of [['lo', 0], ['hi', 1]]) {
     const m = parseNote(e.target.value);
     const ok = m != null && (i ? m > S.range[0] : m < S.range[1]);
     e.target.setAttribute('aria-invalid', !ok);
-    if (!ok) return status('Type a note name with its octave, like F2 or Bb3');
+    $('rangeError').hidden = ok;
+    if (!ok) return status('Type a note name with its octave, like F2 or Bb3', { error: true });
     S.range[i] = m;
     e.target.value = noteName(m, S.flats);
     save(id, noteName(m));
@@ -369,7 +481,7 @@ async function micOn() {
     // The browser's voice processing bends pitch and fights the music; we want the raw signal.
     S.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   } catch {
-    status('Microphone access was blocked — allow it in the browser to see your pitch');
+    status('Microphone access was blocked — allow it in the browser to see your pitch', { error: true });
     return false;
   }
   await ctx.resume();
@@ -384,9 +496,11 @@ async function micOn() {
 function micOff() {
   S.mic.getTracks().forEach(t => t.stop());
   S.mic = S.analyser = null;
+  S.cursorMidi = null;
   $('mic').textContent = 'Mic off';
   $('mic').setAttribute('aria-pressed', false);
   $('sung').textContent = '–';
+  $('sung').dataset.state = 'idle';
 }
 
 $('mic').onclick = () => (S.mic ? (S.recording || micOff()) : micOn());
@@ -424,7 +538,7 @@ async function finishTake(chunks) {
     $('ab').disabled = false;
     status('Take recorded — press A/B while playing to compare with the original');
   } catch {
-    status('Could not read the recording');
+    status('Could not read the recording', { error: true });
   }
 }
 
@@ -464,6 +578,7 @@ $('fixLyrics').onclick = () => {
   dlg.showModal();
 };
 $('lyricsClose').onclick = () => dlg.close();
+dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
 
 $('lyricsSearch').addEventListener('submit', async e => {
   e.preventDefault();
@@ -508,7 +623,7 @@ function lyricsNotice() {
 // ---------- piano roll ----------
 const cv = $('roll');
 const g = cv.getContext('2d');
-const GUT = 46, TOP = 26, BOT = 32;
+const GUT = 48, TOP = 26, BOT = 32;
 const playX = () => GUT + (cv.clientWidth - GUT) * 0.3;
 
 // Where things sit on the roll for a given playhead position: time <-> x, pitch <-> y.
@@ -526,18 +641,20 @@ function geom(pos) {
   };
 }
 
-function draw(pos, sungMidi) {
+function draw(pos, sungMidi, activeTarget) {
+  const T = getTheme(S.theme);
+  const reduced = reducedMotion();
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
   if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  g.fillStyle = '#12141a';
+  g.fillStyle = T.roll;
   g.fillRect(0, 0, W, H);
   g.textBaseline = 'middle';
   if (!S.an) {
-    g.fillStyle = '#9aa1b2';
-    g.font = '16px system-ui';
+    g.fillStyle = T.dim;
+    g.font = `400 12.5px ${T.mono}`;
     g.textAlign = 'center';
-    g.fillText(S.song ? 'Loading…' : 'Pick a song on the left, or drop an audio file anywhere to add one', W / 2, H / 2);
+    g.fillText(S.song ? 'LOADING TRACK…' : 'OPEN LIBRARY (B) OR DROP AN AUDIO FILE TO BEGIN', W / 2, H / 2);
     g.textAlign = 'left';
     return;
   }
@@ -545,34 +662,100 @@ function draw(pos, sungMidi) {
   const { px, sh, lo, hi, rh, rlo, rhi, X, Y, tMin, tMax } = geom(pos);
   const isBlack = m => [1, 3, 6, 8, 10].includes(((m % 12) + 12) % 12);
 
-  // pitch rows; the comfortable range is the lit band
+  // pitch rows: whisper-subtle alternating bands
   for (let m = lo; m <= hi; m++) {
-    const inRange = m >= rlo && m <= rhi;
-    g.fillStyle = inRange ? (isBlack(m) ? '#1c2a3a' : '#223347') : (isBlack(m) ? '#15171d' : '#191c23');
+    g.fillStyle = isBlack(m) ? T.rowAlt : T.roll;
     g.fillRect(GUT, Y(m), W - GUT, rh + 0.5);
-    if (((m % 12) + 12) % 12 === 0) { g.fillStyle = '#39405280'; g.fillRect(GUT, Y(m) + rh, W - GUT, 1); }
+    if (((m % 12) + 12) % 12 === 0) {
+      g.fillStyle = T.line;
+      g.fillRect(GUT, Y(m) + rh, W - GUT, 1);
+    }
   }
-  g.fillStyle = '#5dd39e';
-  g.fillRect(GUT, Y(rhi), W - GUT, 1);
-  g.fillRect(GUT, Y(rlo) + rh, W - GUT, 1);
 
-  if (S.loop) { g.fillStyle = '#ffd16622'; g.fillRect(X(S.loop[0]), 0, (S.loop[1] - S.loop[0]) * PPS, H); }
-  for (const t of S.loop ?? (S.pendingA != null ? [S.pendingA] : [])) { g.fillStyle = '#ffd166'; g.fillRect(X(t), 0, 1.5, H); }
+  // comfortable vocal range band + dashed hairline bounds
+  const bandTop = Math.max(TOP, Y(rhi)), bandBot = Math.min(H - BOT, Y(rlo) + rh);
+  if (bandBot > bandTop) {
+    g.save();
+    g.globalAlpha = 0.055;
+    g.fillStyle = T.noteStroke;
+    g.fillRect(GUT, bandTop, W - GUT, bandBot - bandTop);
+    g.globalAlpha = 0.5;
+    g.strokeStyle = T.noteStroke;
+    g.lineWidth = 1;
+    g.setLineDash([2, 4]);
+    g.beginPath();
+    g.moveTo(GUT, Y(rhi) + 0.5); g.lineTo(W, Y(rhi) + 0.5);
+    g.moveTo(GUT, Y(rlo) + rh + 0.5); g.lineTo(W, Y(rlo) + rh + 0.5);
+    g.stroke();
+    g.restore();
+  }
 
-  // target notes
-  const blocks = new Path2D(), shown = [];
+  // subtle vertical chord-change hairline guides across roll
+  g.fillStyle = T.lineSoft;
+  for (const c of S.an.chords) {
+    if (c.t < tMin || c.t > tMax) continue;
+    g.fillRect(Math.round(X(c.t)) + 0.5, TOP, 1, H - TOP - BOT);
+  }
+
+  // loop region
+  if (S.loop) {
+    g.fillStyle = T.loopTint;
+    g.fillRect(X(S.loop[0]), TOP, (S.loop[1] - S.loop[0]) * PPS, H - TOP - BOT);
+  }
+  for (const t of S.loop ?? (S.pendingA != null ? [S.pendingA] : [])) {
+    g.fillStyle = T.loopEdge;
+    g.fillRect(X(t), TOP, 1, H - TOP - BOT);
+  }
+
+  // target notes with playhead sweep fill & out-of-range dashed outline
+  const activeBlocks = new Path2D(), shown = [];
+  const notePad = rh > 8 ? 1.5 : 0.5;
+  const noteH = Math.max(3, rh - 2 * notePad);
   for (const n of S.an.notes) {
     if (n.t + n.d < tMin || n.t > tMax) continue;
-    const m = n.midi + sh, x = X(n.t), w = Math.max(2, n.d * PPS - 1), active = pos >= n.t && pos < n.t + n.d;
+    const m = n.midi + sh, x = X(n.t), w = Math.max(2, n.d * PPS - 1), y = Y(m) + notePad;
     const inRange = m >= rlo && m <= rhi;
-    g.fillStyle = inRange ? (active ? '#9cc8ff' : '#4f9cff') : (active ? '#ffc09c' : '#ff8a4f');
-    g.fillRect(x, Y(m) + 1, w, rh - 2);
-    blocks.rect(x, Y(m) + 1, w, rh - 2);
+    const frac = noteSweepFraction(pos, n);
+    if (!inRange) {
+      g.save();
+      g.globalAlpha = frac > 0 && frac < 1 ? 0.24 : 0.14;
+      g.fillStyle = T.oob;
+      g.fillRect(x, y, w, noteH);
+      g.globalAlpha = 0.9;
+      g.strokeStyle = T.oob;
+      g.lineWidth = 1;
+      g.setLineDash([3, 2]);
+      g.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, noteH - 1));
+      g.restore();
+    } else if (T.fadePast && frac >= 1) {
+      g.fillStyle = T.notePast;
+      g.fillRect(x, y, w, noteH);
+    } else if (frac > 0 && frac < 1) {
+      g.fillStyle = T.noteFill;
+      g.fillRect(x, y, w, noteH);
+      const sw = Math.max(1, w * frac);
+      g.fillStyle = T.noteActive;
+      g.fillRect(x, y, sw, noteH);
+      activeBlocks.rect(x, y, sw, noteH);
+      g.strokeStyle = T.noteStroke;
+      g.lineWidth = 0.8;
+      g.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, noteH - 1));
+    } else {
+      g.fillStyle = T.noteFill;
+      g.fillRect(x, y, w, noteH);
+      g.strokeStyle = T.noteStroke;
+      g.lineWidth = 0.8;
+      g.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, noteH - 1));
+    }
     shown.push([n, m, x, w]);
-    if (n === S.sel) { g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.strokeRect(x - 1, Y(m), w + 2, rh); }
+    if (n === S.sel) {
+      g.strokeStyle = T.ink;
+      g.lineWidth = 1.5;
+      g.strokeRect(x - 1, Y(m) + 0.5, w + 2, rh - 1);
+    }
   }
 
-  // the original singer's pitch curve, on top: bright on the background, dark where it crosses a note block
+  // original singer's pitch trace: muted on roll, contrast-inverted inside swept active blocks
   const curve = new Path2D();
   let pen = false;
   for (let i = Math.max(0, Math.floor(tMin / S.an.hop)); i < Math.min(S.an.f0.length, tMax / S.an.hop); i++) {
@@ -582,89 +765,149 @@ function draw(pos, sungMidi) {
     pen ? curve.lineTo(x, y) : curve.moveTo(x, y);
     pen = true;
   }
-  g.lineWidth = 2;
-  g.lineJoin = 'round';
-  g.strokeStyle = '#ffd9f0';
-  g.stroke(curve);
   g.save();
-  g.clip(blocks);
-  g.strokeStyle = '#3a0d5c';
+  g.lineWidth = 1.3;
+  g.lineJoin = 'round';
+  g.globalAlpha = 0.55;
+  g.strokeStyle = T.f0;
+  g.stroke(curve);
+  g.clip(activeBlocks);
+  g.globalAlpha = 0.9;
+  g.strokeStyle = T.f0OnNote;
   g.stroke(curve);
   g.restore();
 
-  // each note's scientific pitch name, above its block so the pitch curve inside stays readable
-  g.font = `600 ${clamp(rh - 1, 9, 12)}px system-ui`;
+  // scientific pitch names above wide notes
+  g.font = `400 ${clamp(rh - 2, 9, 11)}px ${T.mono}`;
+  g.fillStyle = T.dim;
   for (const [, m, x, w] of shown) {
-    if (w <= 10) continue;
-    g.fillStyle = '#e3e9f7';
-    g.fillText(noteName(m, S.flats), x, Y(m) - 6);
+    if (w <= 16) continue;
+    g.fillText(noteName(m, S.flats), x, Y(m) - 5);
   }
 
-  // what you sang: green when it matches the target note (same octave), yellow otherwise
+  // historical sung pitch trail: target-relative cobalt/vermilion, neutral dim when idle
   const dotW = PPS / SUNG_RATE + 0.5;
   for (let i = Math.max(0, Math.floor(tMin * SUNG_RATE)); i < Math.min(S.sung.length, tMax * SUNG_RATE); i++) {
     const v = S.sung[i];
     if (Number.isNaN(v)) continue;
     const target = noteAt(i / SUNG_RATE);
-    g.fillStyle = target && Math.abs(v - target.midi - sh) <= 0.5 ? '#5dff9b' : '#ffe14f';
-    g.fillRect(X(i / SUNG_RATE), Y(v - 0.5) - 1.5, dotW, 3);
+    const st = pitchState(v, target ? target.midi + sh : null);
+    g.fillStyle = st === 'ok' ? T.pitchOk : st === 'off' ? T.pitchOff : T.dim;
+    g.globalAlpha = st === 'idle' ? 0.55 : 0.92;
+    g.fillRect(X(i / SUNG_RATE), Y(v - 0.5) - 1.25, dotW, 2.5);
   }
+  g.globalAlpha = 1;
 
-  // chords (top strip) and lyrics (bottom strip), on the same time axis as the notes
-  g.fillStyle = '#161922';
+  // top chord strip and bottom lyric strip
+  g.fillStyle = T.panel;
   g.fillRect(0, 0, W, TOP);
   g.fillRect(0, H - BOT, W, BOT);
-  g.font = '600 13px system-ui';
+  g.fillStyle = T.line;
+  g.fillRect(0, TOP - 1, W, 1);
+  g.fillRect(0, H - BOT, W, 1);
+
+  g.font = `400 11px ${T.mono}`;
   for (const c of S.an.chords) {
     if (c.t + c.d < tMin || c.t > tMax) continue;
-    g.fillStyle = '#39405a';
-    g.fillRect(X(c.t), 4, 1, TOP - 8);
-    g.fillStyle = pos >= c.t && pos < c.t + c.d ? '#ffd166' : '#b9c0d0';
-    g.fillText(transposeChord(c.label, S.semis, S.flats), X(c.t) + 5, TOP / 2 + 1);
+    g.fillStyle = T.line;
+    g.fillRect(X(c.t), 5, 1, TOP - 10);
+    g.fillStyle = pos >= c.t && pos < c.t + c.d ? T.noteActive : T.dim;
+    g.fillText(transposeChord(c.label, S.semis, S.flats), X(c.t) + 6, TOP / 2);
   }
   let lastEnd = -Infinity;
   S.wordRects = []; // where each word was drawn, for dragging it in edit mode
   for (const w of S.an.words) {
     if (w.t < tMin - 3 || w.t > tMax) continue;
     const now = pos >= w.t && pos < w.t + w.d;
-    g.font = `${now ? '700 ' : ''}15px system-ui`;
-    const x = Math.max(X(w.t), lastEnd + 5); // nudge right rather than overprint in fast passages
-    g.fillStyle = now ? '#ffd166' : S.sel === w ? '#ffffff' : '#d5d9e3';
-    g.fillText(w.w, x, H - BOT / 2);
+    g.font = `400 12.5px ${T.mono}`;
+    const x = Math.max(X(w.t), lastEnd + 7); // nudge right rather than overprint in fast passages
+    g.fillStyle = now ? T.pitchOk : S.sel === w ? T.ink : T.dim;
+    g.fillText(w.w, x, H - BOT / 2 + 1);
     lastEnd = x + g.measureText(w.w).width;
     S.wordRects.push({ w, x, width: lastEnd - x });
     if (S.edit) { // a slim bar for how long the word lasts: its left end is the start time, the right end can be dragged
       const bx = X(w.t), bw = Math.max(3, w.d * PPS - 2);
-      g.globalAlpha = now || S.sel === w ? 1 : 0.55;
-      g.fillStyle = S.sel === w ? '#ffffff' : now ? '#ffd166' : '#8f9ac0';
-      g.beginPath();
-      g.roundRect(bx, H - BOT + 3, bw, 4, 2);
-      g.fill();
+      g.globalAlpha = now || S.sel === w ? 1 : 0.6;
+      g.fillStyle = S.sel === w ? T.ink : now ? T.pitchOk : T.noteStroke;
+      g.fillRect(bx, H - BOT + 3, bw, 3);
       g.globalAlpha = 1;
       S.wordRects.at(-1).bar = [bx, bx + bw];
     }
   }
 
-  // pitch labels gutter
-  g.fillStyle = '#161922';
+  // piano-key gutter (left 48px)
+  g.fillStyle = T.panel;
   g.fillRect(0, 0, GUT, H);
-  g.font = `${clamp(rh, 9, 12)}px system-ui`;
+  for (let m = lo; m <= hi; m++) {
+    if (!isBlack(m)) continue;
+    const ky = Y(m) + 1, kh = Math.max(2, rh - 2);
+    if (ky + kh < TOP || ky > H - BOT) continue;
+    g.fillStyle = S.theme === 'dark' ? T.line : T.ink;
+    g.globalAlpha = S.theme === 'dark' ? 0.95 : 0.72;
+    g.fillRect(0, ky, 13, kh);
+  }
+  g.globalAlpha = 1;
+  g.fillStyle = T.line;
+  g.fillRect(GUT - 1, 0, 1, H);
+
+  g.font = `400 ${clamp(rh - 1, 9, 10.5)}px ${T.mono}`;
   g.textAlign = 'right';
   for (let m = lo; m <= hi; m++) {
     const isC = ((m % 12) + 12) % 12 === 0;
-    if (isBlack(m) || (rh < 9 && !isC && m !== rlo && m !== rhi)) continue;
-    g.fillStyle = m === rlo || m === rhi ? '#5dd39e' : isC ? '#e6e8ee' : '#7d8597';
-    g.fillText(noteName(m, S.flats), GUT - 6, Y(m) + rh / 2 + 0.5);
+    if (isBlack(m) || (rh < 10 && !isC && m !== rlo && m !== rhi)) continue;
+    g.fillStyle = m === rlo || m === rhi ? T.noteStroke : isC ? T.ink : T.dim;
+    g.fillText(noteName(m, S.flats), GUT - 5, Y(m) + rh / 2 + 0.5);
   }
   g.textAlign = 'left';
 
-  g.fillStyle = '#ffffff';
-  g.fillRect(px, 0, 1.5, H);
-  if (sungMidi != null) {
-    g.fillStyle = '#5dff9b';
+  // onset glint ring when playhead strikes a new note
+  const glint = glintState(performance.now(), S.onset?.t ?? null, reduced);
+  if (glint && S.onset) {
+    g.save();
+    g.strokeStyle = T.noteActive;
+    g.globalAlpha = glint.alpha;
+    g.lineWidth = 1;
     g.beginPath();
-    g.arc(px, clamp(Y(sungMidi - 0.5), TOP, H - BOT), 5, 0, 2 * Math.PI);
+    g.arc(px, clamp(Y(S.onset.midi + sh - 0.5), TOP, H - BOT), glint.r, 0, 2 * Math.PI);
+    g.stroke();
+    g.restore();
+  }
+
+  // crisp 1px playhead + triangle cap
+  g.fillStyle = T.playhead;
+  g.fillRect(Math.round(px) + 0.5, TOP, 1, H - TOP - BOT);
+  g.beginPath();
+  g.moveTo(px - 3.5, TOP);
+  g.lineTo(px + 4.5, TOP);
+  g.lineTo(px + 0.5, TOP + 5);
+  g.closePath();
+  g.fill();
+
+  // smoothed live pitch cursor + quiet cobalt/ice lock-in ring
+  if (sungMidi != null) {
+    S.cursorMidi = reduced || S.cursorMidi == null ? sungMidi : S.cursorMidi + (sungMidi - S.cursorMidi) * 0.35;
+    const cy = clamp(Y(S.cursorMidi - 0.5), TOP, H - BOT);
+    const st = pitchState(sungMidi, liveTargetMidi(activeTarget, S.playing, sh));
+    const col = st === 'ok' ? T.pitchOk : st === 'off' ? T.pitchOff : T.ink;
+    if (st === 'ok') {
+      g.save();
+      g.strokeStyle = T.pitchOk;
+      g.globalAlpha = 0.35;
+      g.lineWidth = 1.2;
+      g.beginPath();
+      g.arc(px + 0.5, cy, 8, 0, 2 * Math.PI);
+      g.stroke();
+      g.restore();
+    }
+    g.fillStyle = col;
+    g.strokeStyle = T.roll;
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.arc(px + 0.5, cy, 3.8, 0, 2 * Math.PI);
     g.fill();
+    g.stroke();
+  } else {
+    S.cursorMidi = null;
   }
 }
 
@@ -726,7 +969,7 @@ function afterEdit() {
     const r = await fetch(`/api/songs/${id}/edits`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ notes: an.notes, words: an.words }),
     }).catch(() => null);
-    status(r?.ok ? '' : 'Could not save your edits — is the app still running?');
+    status(r?.ok ? '' : 'Could not save your edits — is the app still running?', { error: !r?.ok });
   }, 500);
 }
 
@@ -915,6 +1158,19 @@ wordBox.addEventListener('blur', () => closeWordBox(true));
 cv.addEventListener('pointercancel', () => { drag = null; });
 
 // The line being sung, large above the roll, with the next one underneath.
+function updateWordUnderline(activeSpan) {
+  const bar = $('wordUnderline');
+  if (!activeSpan) {
+    bar.style.opacity = '0';
+    return;
+  }
+  bar.style.top = '0px';
+  bar.style.bottom = 'auto';
+  bar.style.width = `${activeSpan.offsetWidth}px`;
+  bar.style.transform = `translate(${activeSpan.offsetLeft}px, ${activeSpan.offsetTop + activeSpan.offsetHeight + 1}px)`;
+  bar.style.opacity = '1';
+}
+
 function showLyrics(pos) {
   const lines = S.lines;
   let i = S.lineIdx;
@@ -926,6 +1182,7 @@ function showLyrics(pos) {
   const line = lines[show] ?? null;
   if (line !== S.shownLine) {
     S.shownLine = line;
+    S.activeWordIdx = -1;
     $('line').replaceChildren(...(line?.words ?? []).flatMap(w => {
       const span = document.createElement('span');
       span.textContent = w.w;
@@ -933,19 +1190,38 @@ function showLyrics(pos) {
     }));
     $('nextLine').textContent = lines[show + 1]?.words.map(w => w.w).join(' ') ?? '';
     if (!lines.length) $('nextLine').textContent = 'No lyrics were found for this song';
+    updateWordUnderline(null);
+    if (!reducedMotion()) {
+      for (const el of [$('line'), $('nextLine')]) {
+        el.classList.remove('line-enter');
+        void el.offsetWidth;
+        el.classList.add('line-enter');
+      }
+    }
   }
+  let nowIdx = -1;
   line?.words.forEach((w, k) => {
     const span = $('line').children[k];
+    const isNow = pos >= w.t && pos < w.t + w.d;
     span.classList.toggle('sung', pos >= w.t + w.d);
-    span.classList.toggle('now', pos >= w.t && pos < w.t + w.d);
+    span.classList.toggle('now', isNow);
+    if (isNow) nowIdx = k;
   });
+  if (nowIdx !== S.activeWordIdx) {
+    S.activeWordIdx = nowIdx;
+    updateWordUnderline(nowIdx >= 0 ? $('line').children[nowIdx] : null);
+  }
 }
+window.addEventListener('resize', () => {
+  updateWordUnderline(S.activeWordIdx >= 0 ? $('line').children[S.activeWordIdx] : null);
+});
 
 function frame() {
   requestAnimationFrame(frame);
   const pos = currentPos();
   if (S.playing && (pos >= S.an.duration || (S.recording && S.loop && pos >= S.loop[1]))) stop();
 
+  const activeTarget = S.an && S.playing ? noteAt(pos) : null;
   let sungMidi = null;
   if (S.analyser) {
     S.analyser.getFloatTimeDomainData(S.micBuf);
@@ -954,22 +1230,30 @@ function frame() {
       sungMidi = hzToMidi(hz) - (S.tune || 0);
       const nearest = Math.round(sungMidi), cents = Math.round((sungMidi - nearest) * 100);
       $('sung').textContent = `${noteName(nearest, S.flats)} ${cents >= 0 ? '+' : ''}${cents}¢`;
+      $('sung').dataset.state = pitchState(sungMidi, liveTargetMidi(activeTarget, S.playing, shift()));
       const t = pos - latency() * S.speed; // you sang this against what you heard a moment ago
       if (S.playing && t >= 0) S.sung[Math.floor(t * SUNG_RATE)] = sungMidi;
-    } else $('sung').textContent = '–';
+    } else {
+      $('sung').textContent = '–';
+      $('sung').dataset.state = 'idle';
+    }
   }
 
   if (S.an) {
-    const n = S.playing ? noteAt(pos) : null;
+    const n = activeTarget;
+    if (n && n !== S.activeNote) S.onset = { t: performance.now(), midi: n.midi };
+    S.activeNote = n;
     if (n) guideOsc.frequency.setValueAtTime(midiToHz(n.midi + shift() + S.tune), ctx.currentTime);
     if (n && n !== S.guideNote) guideEnv.gain.setValueAtTime(0.05, ctx.currentTime); // re-strike, so repeated notes are heard as separate
     S.guideNote = n;
     guideEnv.gain.setTargetAtTime(n ? 0.3 : 0, ctx.currentTime, 0.015);
     $('time').textContent = `${fmt(pos)} / ${fmt(S.an.duration)}`;
+    const activeChord = chordAt(pos);
+    $('chordNow').textContent = activeChord ? transposeChord(activeChord.label, S.semis, S.flats) : '';
     if (document.activeElement !== $('seek')) $('seek').value = pos;
     showLyrics(pos);
   }
-  draw(pos, sungMidi);
+  draw(pos, sungMidi, activeTarget);
 }
 
 applyMix();

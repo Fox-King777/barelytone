@@ -1,108 +1,252 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="orbit">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Barelytone</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Geist+Mono:wght@300;400;500&family=IBM+Plex+Mono:wght@300;400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
-  <aside>
-    <h1>Barelytone</h1>
-    <form id="add">
-      <label>Add a song: choose an audio file, or drop one anywhere <input type="file" id="file" accept="audio/*,.mp3,.wav,.flac,.m4a"></label>
-      <label>or paste a YouTube link <input type="url" id="url" placeholder="https://…"></label>
-      <button>Add link</button>
-    </form>
-    <ul id="songs"></ul>
+  <aside id="libraryDrawer" aria-label="Song library">
+    <div class="drawer-inner">
+      <div class="drawer-head">
+        <span class="brand">BARELYTONE</span>
+        <span class="meta-tag" id="songCount">0 songs</span>
+      </div>
+
+      <form id="add" class="add-form">
+        <span class="section-label">FIG.01 / ADD TRACK</span>
+        <label class="drop-box">
+          <span>+ Choose or drop audio file</span>
+          <input type="file" id="file" accept="audio/*,.mp3,.wav,.flac,.m4a">
+        </label>
+        <div class="url-row">
+          <input type="url" id="url" placeholder="Paste YouTube link…" aria-label="YouTube link">
+          <button type="submit">Add</button>
+        </div>
+      </form>
+
+      <div class="ledger-head">
+        <span class="section-label">LEDGER</span>
+      </div>
+      <ul id="songs"></ul>
+    </div>
   </aside>
 
   <main>
-    <header>
-      <h2 id="title">Pick or add a song</h2>
-      <span id="status" role="status"></span>
+    <header class="topbar">
+      <div class="zone zone-left">
+        <button id="libraryToggle" type="button" aria-expanded="true" aria-controls="libraryDrawer" title="Toggle library (B)">≡</button>
+        <h2 id="title">Pick or add a song</h2>
+        <output id="keyname" aria-label="Song key"></output>
+      </div>
+
+      <div class="zone zone-tune">
+        <span class="group" title="Shifts the whole song. A new key takes about 15 seconds to prepare the first time.">
+          <span class="klabel">KEY</span>
+          <button type="button" class="quiet" data-key="-12" aria-label="Key down an octave">−8va</button>
+          <button type="button" data-key="-1" aria-label="Key down a semitone">−1</button>
+          <output id="key">0</output>
+          <button type="button" data-key="1" aria-label="Key up a semitone">+1</button>
+          <button type="button" class="quiet" data-key="12" aria-label="Key up an octave">+8va</button>
+        </span>
+        <span class="vdiv" aria-hidden="true"></span>
+        <span class="group" title="Moves only the target notes and guide melody, e.g. to sing a song an octave below the original singer">
+          <span class="klabel">OCT</span>
+          <button type="button" data-oct="-1" aria-label="Target notes down an octave">−</button>
+          <output id="oct">0</output>
+          <button type="button" data-oct="1" aria-label="Target notes up an octave">+</button>
+        </span>
+        <span class="vdiv" aria-hidden="true"></span>
+        <label class="group">
+          <span class="klabel">SPD</span>
+          <select id="speed" aria-label="Playback speed">
+            <option value="0.5">0.50×</option>
+            <option value="0.6">0.60×</option>
+            <option value="0.75">0.75×</option>
+            <option value="0.85">0.85×</option>
+            <option value="1" selected>1.00×</option>
+            <option value="1.15">1.15×</option>
+            <option value="1.25">1.25×</option>
+          </select>
+        </label>
+        <button id="fit" type="button" title="Pick the key and target octave that put the most of this song inside your range">Fit range</button>
+      </div>
+
+      <div class="zone zone-tools">
+        <button id="edit" type="button" aria-pressed="false" title="Edit notes &amp; lyrics (E)">Edit</button>
+        <button id="setupToggle" type="button" aria-expanded="false" aria-controls="setupPopover" aria-label="Voice, latency, and theme setup" title="Setup &amp; theme">⚙</button>
+        <button id="helpToggle" type="button" aria-label="Shortcuts and guide" title="Shortcuts &amp; guide (?)">?</button>
+      </div>
     </header>
 
-    <div class="bar">
-      <button id="play" title="Space">Play</button>
-      <span id="time">0:00 / 0:00</span>
-      <span class="group" title="Shifts the whole song. A new key takes about 15 seconds to prepare the first time.">Key
-        <button data-key="-12" aria-label="Key down an octave">−8va</button>
-        <button data-key="-1" aria-label="Key down a semitone">−1</button>
-        <output id="key">0</output>
-        <button data-key="1" aria-label="Key up a semitone">+1</button>
-        <button data-key="12" aria-label="Key up an octave">+8va</button>
-        <output id="keyname"></output>
-      </span>
-      <span class="group" title="Moves only the target notes and guide melody, e.g. to sing a song an octave below the original singer">Target octave
-        <button data-oct="-1" aria-label="Target notes down an octave">−</button>
-        <output id="oct">0</output>
-        <button data-oct="1" aria-label="Target notes up an octave">+</button>
-      </span>
-      <label class="group">Speed
-        <select id="speed">
-          <option value="0.5">50%</option><option value="0.6">60%</option><option value="0.75">75%</option>
-          <option value="0.85">85%</option><option value="1" selected>100%</option>
-          <option value="1.15">115%</option><option value="1.25">125%</option>
-        </select>
-      </label>
-      <span class="group">Loop
-        <button id="loopA">Set A</button>
-        <button id="loopB">Set B</button>
-        <button id="loopLine" title="Loop the lyric line shown above the roll (L)">This line</button>
-        <button id="loopClear" title="Esc">Clear</button>
-      </span>
-    </div>
-
-    <div class="bar">
-      <button id="mic" aria-pressed="false">Mic off</button>
-      <output id="sung" aria-label="Note you are singing">–</output>
-      <button id="rec" aria-pressed="false">● Record</button>
-      <button id="ab" disabled>A/B: original</button>
-      <label class="group">My range
-        <input id="lo" size="3" aria-label="Lowest comfortable note"> –
-        <input id="hi" size="3" aria-label="Highest comfortable note">
-      </label>
-      <button id="edit" aria-pressed="false" title="Correct the guide notes and the lyric timing by hand (E)">Edit notes &amp; lyrics</button>
-      <button id="fit" title="Pick the key and target octave that put the most of this song inside your range">Fit song to my range</button>
-      <label class="group" title="Delay between the sound leaving the app and your voice coming back in. Raise it (about 150–250 for Bluetooth headphones) if your pitch line trails the notes.">Mic latency
-        <input id="latency" type="number" min="0" max="500" step="10"> ms
-      </label>
-    </div>
-
-    <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position in the song">
-    <div id="lyrics"><p id="line"></p><p id="nextLine"></p><button id="fixLyrics" hidden>Fix lyrics</button></div>
-
-    <dialog id="lyricsDialog" aria-labelledby="lyricsTitle">
-      <h3 id="lyricsTitle">Lyrics</h3>
-      <p id="lyricsNow" class="hint"></p>
-      <form id="lyricsSearch" class="bar">
-        <input id="lyricsQuery" aria-label="Song title and artist" placeholder="Song title and artist">
-        <button>Search online</button>
-      </form>
-      <ul id="lyricsResults"></ul>
-      <label for="lyricsText">…or paste or correct the lyrics here, one line per line. They are timed to the recording automatically, which replaces any timing you dragged by hand.</label>
-      <textarea id="lyricsText" rows="9"></textarea>
-      <div class="bar">
-        <button id="lyricsApply">Use these lyrics</button>
-        <button id="lyricsRevert" title="Go back to what speech recognition heard in the recording">Use speech recognition instead</button>
-        <button id="lyricsClose">Close</button>
+    <div id="setupPopover" class="popover" hidden role="region" aria-label="Setup and theme">
+      <div class="pop-section">
+        <span class="section-label">THEME</span>
+        <div class="segmented" role="group" aria-label="Color theme">
+          <button type="button" data-theme-choice="orbit" aria-pressed="true">ORBIT</button>
+          <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+          <button type="button" data-theme-choice="oto" aria-pressed="false">oto.</button>
+        </div>
       </div>
-    </dialog>
-
-    <div id="editBar" class="bar" hidden>
-      <button id="undo" title="⌘Z / Ctrl+Z">Undo</button>
-      <button id="delNote" title="Delete the selected note or lyric word (Delete / Backspace)">Delete selected</button>
-      <button id="resetNotes">Reset notes to automatic</button>
-      <span class="hint">Drag a note to move it, its ends to resize · drag on empty space to draw a note · click a note to select and hear it, ↑/↓ change its pitch · drag a lyric word to retime it (hold Option/Alt for the whole line), the right end of its bar to change how long it lasts, click it and press Delete to remove it · double-click a word to retype it, or an empty spot in the lyric strip to add words there · changes save by themselves</span>
+      <div class="pop-section">
+        <span class="section-label">VOICE RANGE</span>
+        <div class="pop-row">
+          <input id="lo" size="4" aria-label="Lowest comfortable note">
+          <span class="dim">–</span>
+          <input id="hi" size="4" aria-label="Highest comfortable note">
+        </div>
+        <p id="rangeError" class="pop-error" hidden>Type a note with its octave, e.g. F2 or Bb3</p>
+      </div>
+      <div class="pop-section">
+        <label class="pop-field" for="latency">
+          <span class="section-label">MIC LATENCY</span>
+          <span class="pop-inline"><input id="latency" type="number" min="0" max="500" step="10"> <span class="dim">ms</span></span>
+        </label>
+        <p class="pop-note">Raise to ~150–250 ms for Bluetooth headphones if your pitch trails the notes.</p>
+      </div>
     </div>
 
-    <canvas id="roll" aria-label="Piano roll: target vocal notes, lyrics, chords and your sung pitch"></canvas>
+    <div id="statusBar" class="status-bar" hidden data-severity="info">
+      <span id="status" role="status"></span>
+      <button id="statusDismiss" type="button" aria-label="Dismiss message">×</button>
+    </div>
 
-    <div id="mixer"></div>
-    <p class="hint">Space play/pause · ←/→ skip 5 s · swipe sideways on the roll to scroll, pinch to zoom · click the roll to jump there · Shift-drag the roll to loop a section · L loops the current line · Esc clears the loop · wear headphones when the mic is on</p>
+    <div id="editBar" class="edit-bar" hidden>
+      <div class="zone">
+        <span class="section-label">EDIT MODE</span>
+        <span class="vdiv" aria-hidden="true"></span>
+        <button id="undo" type="button" title="⌘Z / Ctrl+Z">Undo</button>
+        <button id="delNote" type="button" title="Delete selected note or lyric word (Delete / Backspace)">Delete</button>
+        <button id="resetNotes" type="button">Reset notes</button>
+      </div>
+      <div class="zone">
+        <span class="auto-save-tag">Auto-saved</span>
+        <button id="editTips" type="button">? Edit tips</button>
+      </div>
+    </div>
+
+    <section id="lyrics" aria-label="Lyrics">
+      <div class="lyrics-lines">
+        <div class="line-wrap">
+          <p id="line"></p>
+          <span id="wordUnderline" aria-hidden="true"></span>
+        </div>
+        <p id="nextLine"></p>
+      </div>
+      <div class="lyrics-side">
+        <output id="chordNow" aria-label="Current chord"></output>
+        <button id="fixLyrics" type="button" hidden>Fix lyrics</button>
+      </div>
+    </section>
+
+    <div class="roll-shell">
+      <canvas id="roll" aria-label="Piano roll: target vocal notes, lyrics, chords and your sung pitch"></canvas>
+    </div>
+
+    <footer class="dock">
+      <input id="seek" type="range" min="0" max="1" step="0.1" value="0" aria-label="Position in the song">
+      <div class="dock-row">
+        <div class="zone">
+          <button id="play" type="button" title="Space">Play</button>
+          <span id="time">0:00 / 0:00</span>
+          <span class="vdiv" aria-hidden="true"></span>
+          <span class="group">
+            <span class="klabel">LOOP</span>
+            <button id="loopA" type="button" title="Mark loop start">A</button>
+            <button id="loopB" type="button" title="Mark loop end">B</button>
+            <button id="loopLine" type="button" title="Loop current lyric line (L)">Line</button>
+            <button id="loopClear" type="button" title="Clear loop (Esc)" disabled>Clear</button>
+          </span>
+        </div>
+        <div class="zone">
+          <button id="mic" type="button" aria-pressed="false">Mic off</button>
+          <output id="sung" data-state="idle" aria-label="Note you are singing">–</output>
+          <button id="rec" type="button" aria-pressed="false">● Rec</button>
+          <button id="ab" type="button" disabled>A/B: original</button>
+          <span class="vdiv" aria-hidden="true"></span>
+          <button id="mixerToggle" type="button" aria-expanded="false" aria-controls="mixerDrawer" title="Toggle stem mixer (M)">Mixer ▾</button>
+        </div>
+      </div>
+
+      <div id="mixerDrawer" class="mixer-drawer collapsed">
+        <div id="mixer"></div>
+      </div>
+    </footer>
   </main>
 
-  <script type="module" src="app.js"></script>
+  <dialog id="lyricsDialog" aria-labelledby="lyricsTitle">
+    <div class="dialog-head">
+      <h3 id="lyricsTitle">Lyrics</h3>
+      <button id="lyricsClose" type="button" aria-label="Close">×</button>
+    </div>
+    <p id="lyricsNow" class="dialog-sub"></p>
+    <form id="lyricsSearch" class="dialog-row">
+      <input id="lyricsQuery" aria-label="Song title and artist" placeholder="Song title and artist">
+      <button type="submit">Search online</button>
+    </form>
+    <ul id="lyricsResults"></ul>
+    <label class="dialog-label" for="lyricsText">Or paste / correct the lyrics below, one line per line. Applying re-times them automatically.</label>
+    <textarea id="lyricsText" rows="9"></textarea>
+    <div class="dialog-actions">
+      <button id="lyricsApply" type="button" class="primary">Use these lyrics</button>
+      <button id="lyricsRevert" type="button" title="Go back to what speech recognition heard in the recording">Use speech recognition</button>
+    </div>
+  </dialog>
+
+  <dialog id="helpDialog" aria-labelledby="helpTitle">
+    <div class="dialog-head">
+      <h3 id="helpTitle">Shortcuts &amp; Guide</h3>
+      <button id="helpClose" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="help-grid">
+      <section class="help-section">
+        <span class="section-label">PLAYBACK &amp; NAVIGATION</span>
+        <dl class="shortcut-list">
+          <div><dt>Play / Pause</dt><dd><kbd>Space</kbd></dd></div>
+          <div><dt>Skip ±5 seconds</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+          <div><dt>Loop current lyric line</dt><dd><kbd>L</kbd></dd></div>
+          <div><dt>Loop region on roll</dt><dd><kbd>Shift</kbd> + Drag</dd></div>
+          <div><dt>Clear loop</dt><dd><kbd>Esc</kbd></dd></div>
+          <div><dt>Scroll / zoom roll</dt><dd>Swipe / Pinch</dd></div>
+          <div><dt>Seek to point</dt><dd>Click roll</dd></div>
+          <div><dt>Toggle Library / Mixer</dt><dd><kbd>B</kbd> / <kbd>M</kbd></dd></div>
+          <div><dt>Shortcuts &amp; Guide</dt><dd><kbd>?</kbd></dd></div>
+        </dl>
+        <p class="help-note">Wear headphones when the mic is on so the mic does not pick up the backing track.</p>
+      </section>
+
+      <section class="help-section" id="helpEditSection">
+        <span class="section-label">EDIT MODE (<kbd>E</kbd>)</span>
+        <dl class="shortcut-list">
+          <div><dt>Move / resize note</dt><dd>Drag body / ends</dd></div>
+          <div><dt>Draw new note</dt><dd>Drag empty space</dd></div>
+          <div><dt>Select &amp; nudge pitch</dt><dd>Click · <kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+          <div><dt>Delete selected</dt><dd><kbd>Delete</kbd></dd></div>
+          <div><dt>Undo edit</dt><dd><kbd>⌘Z</kbd> / <kbd>Ctrl+Z</kbd></dd></div>
+          <div><dt>Retime lyric word / line</dt><dd>Drag · <kbd>Alt</kbd> + Drag</dd></div>
+          <div><dt>Adjust word duration</dt><dd>Drag bar right edge</dd></div>
+          <div><dt>Retype or insert words</dt><dd>Double-click lyric strip</dd></div>
+        </dl>
+        <p class="help-note">Edits save automatically. Use Reset notes in the Edit bar to restore automatic notes.</p>
+      </section>
+
+      <section class="help-section help-legend">
+        <span class="section-label">PITCH LEGEND</span>
+        <div class="legend-items">
+          <span><i class="swatch sw-target"></i>Target note (in range)</span>
+          <span><i class="swatch sw-oob"></i>Out of range</span>
+          <span><i class="swatch sw-ok"></i>Live voice on pitch</span>
+          <span><i class="swatch sw-off"></i>Live voice off pitch</span>
+          <span><i class="swatch sw-idle"></i>Live voice (no target)</span>
+        </div>
+      </section>
+    </div>
+  </dialog>
+
+  <script type="module" src="app.js?v=2"></script>
 </body>
 </html>

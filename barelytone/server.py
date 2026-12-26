@@ -205,4 +205,11 @@ def delete_song(sid: str):
     return {"ok": True}
 
 
-app.mount("/", StaticFiles(directory=ROOT / "web", html=True))
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope):
+        res = await super().get_response(path, scope)
+        res.headers["Cache-Control"] = "no-cache"
+        return res
+
+
+app.mount("/", _NoCacheStaticFiles(directory=ROOT / "web", html=True))
