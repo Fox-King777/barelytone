@@ -1,7 +1,6 @@
 """Pure signal -> symbols helpers (no I/O), so they can be tested without models."""
 import difflib
 import re
-import unicodedata
 
 import numpy as np
 
@@ -112,160 +111,23 @@ def lyrics_from_lrc(synced, duration):
     return words
 
 
+_JUNK_LINE = re.compile(
+    r"^\s*(?:[\[(].*[\])]|you might also like|see .+ live|get tickets as low as.+|\d+\s*contributors?.*|\d*embed)\s*$",
+    re.IGNORECASE,
+)
+
+
 def lyric_lines(text):
-    """The words to sing in each line of a lyrics text; section labels like [Chorus] or (x2) are dropped."""
-    lines = [tokenize(line) for line in text.splitlines() if not re.fullmatch(r"\s*[\[(].*[\])]\s*", line)]
-    return [line for line in lines if line]
-
-
-def _letters(word):
-    """A word as the aligner's alphabet spells it: a-z and apostrophe, accents removed."""
-    plain = unicodedata.normalize("NFKD", word.lower().replace("\u2019", "'"))
-    return re.sub(r"[^a-z']", "", plain).strip("'")
-
-
-def ctc_align(emission, tokens, blank=0, star=None, windows=None):
-    """Forced alignment: the best placement of a known token sequence on CTC output.
-
-    emission: T x V log-probabilities per frame. tokens: label ids in singing order; the id
-    `star` stands for "anything" (singing that is not in the text) and costs a flat rate.
-    windows: optional (first_frame, last_frame) each token must stay inside, or None.
-    Returns ([(start_frame, end_frame)] per token, mean log-probability of the real tokens),
-    or None when the tokens cannot be fitted into the frames.
-    """
-    T, n = len(emission), len(tokens)
-    if not n or T < n:
-        return None
-    if star is not None:  # an extra column: -1 per frame, cheaper than forcing a wrong letter, dearer than a right one
-        emission = np.concatenate([emission, np.full((T, 1), -1.0, emission.dtype)], axis=1)
-        tokens = [emission.shape[1] - 1 if t == star else t for t in tokens]
-    labels = np.full(2 * n + 1, blank)
-    labels[1::2] = tokens
-    S = len(labels)
-    skip = np.zeros(S, dtype=bool)  # a token may follow the previous one directly unless it repeats it
-    skip[3::2] = labels[3::2] != labels[1:-2:2]
-    lo, hi = np.zeros(S, dtype=int), np.full(S, T - 1)
-    for i, w in enumerate(windows or []):
-        if w is not None:
-            lo[2 * i + 1], hi[2 * i + 1] = w
-    neg = -1e30
-    score = np.full(S, neg)
-    score[:2] = emission[0, labels[:2]]
-    score[lo > 0] = neg
-    back = np.zeros((T, S), dtype=np.uint8)
-    for t in range(1, T):
-        one = np.concatenate([[neg], score[:-1]])
-        two = np.where(skip, np.concatenate([[neg, neg], score[:-2]]), neg)
-        options = np.stack([score, one, two])
-        back[t] = options.argmax(axis=0)
-        score = options.max(axis=0) + emission[t, labels]
-        score[(t < lo) | (t > hi)] = neg
-    s = S - 1 if score[S - 1] >= score[S - 2] else S - 2
-    if score[s] < neg / 2:
-        return None
-    spans, total, frames = [[None, None] for _ in range(n)], 0.0, 0
-    for t in range(T - 1, -1, -1):
-        if s % 2:
-            i = s // 2
-            spans[i][0] = t
-            spans[i][1] = spans[i][1] or t + 1
-            if star is None or tokens[i] != emission.shape[1] - 1:
-                total, frames = total + float(emission[t, labels[s]]), frames + 1
-        s -= int(back[t, s])
-    return [tuple(sp) for sp in spans], total / max(frames, 1)
-
-
-def force_align_lyrics(emission, frame_s, lines, vocab, windows=None):
-    """Time known lyrics against the recording itself.
-
-    emission: the aligner's T x V output on the vocal track, frame_s seconds per frame.
-    lines: lyric_lines(text). vocab: letter -> emission column (column 0 is the CTC blank).
-    windows: optional (earliest, latest) seconds per word, or None for a word that may land
-    anywhere between its neighbours - rough positions known from elsewhere (what speech
-    recognition heard, or line-synced lyrics) that keep the aligner from drifting.
-    Returns ([{t, d, w, nl?}], fit, word_fits): fit is the mean log-probability of the letters
-    and word_fits the same per word (near 0 = clearly heard there, very negative = the aligner
-    heard nothing like it, so that word's position is a guess). None when the text is not in
-    an alphabet the aligner knows or does not fit the recording.
-    """
-    STAR = -1
-    tokens, spans, owner = [], [], []  # owner: index of the word each token belongs to
-    words = [(w, k == 0, li) for li, line in enumerate(lines) for k, w in enumerate(line)]
-    spelled = [_letters(w) for w, _, _ in words]
-    if not words or sum(all(c in vocab for c in s) and bool(s) for s in spelled) < 0.6 * len(words):
-        return None
-    for wi, ((_, first, li), letters) in enumerate(zip(words, spelled)):
-        if first:  # between lines the singer may breathe, ad-lib or repeat something that is not written
-            tokens.append(STAR)
-            spans.append(None)
-            owner.append(None)
-        span = None
-        if windows and windows[wi] is not None:
-            a, b = windows[wi]
-            span = (max(0, int(a / frame_s)), min(len(emission) - 1, int(b / frame_s)))
-        for c in letters:
-            if c in vocab:
-                tokens.append(vocab[c])
-                spans.append(span)
-                owner.append(wi)
-    tokens.append(STAR)  # whatever is sung after the last written line
-    spans.append(None)
-    owner.append(None)
-    fitted = ctc_align(emission, tokens, star=STAR, windows=spans if windows else None)
-    if fitted is None and windows:  # the rough positions contradict the recording: go without them
-        fitted = ctc_align(emission, tokens, star=STAR)
-    if fitted is None:
-        return None
-    spans, fit = fitted
-    times = [None] * len(words)
-    heard = [[] for _ in words]
-    for (a, b), wi, tok in zip(spans, owner, tokens):
-        if wi is not None:
-            times[wi] = (a * frame_s, b * frame_s) if times[wi] is None else (times[wi][0], b * frame_s)
-            heard[wi].append(float(emission[a:b, tok].max()))
-    word_fits = [round(float(np.mean(h)), 2) if h else 0.0 for h in heard]
-    out, last_end = [], 0.0
-    for wi, (w, first, _) in enumerate(words):
-        if times[wi] is None:  # nothing alignable in it (a number, a symbol): tuck it in after the previous word
-            times[wi] = (last_end, last_end + 0.05)
-        t, end = times[wi]
-        last_end = end
-        out.append({"t": round(t, 3), "d": round(max(end - t, 0.05), 3), "w": w, **({"nl": True} if first else {})})
-    return out, round(fit, 3), word_fits
-
-
-def snap_to_onsets(words, onsets, tolerance=0.12):
-    """Move each word start to the nearest note onset within `tolerance` seconds: syllables begin
-    on notes, and the note track places those starts more finely than the aligner's 20 ms frames."""
-    onsets = np.sort(np.asarray(onsets, float))
-    out, floor = [], 0.0
-    for w in words:
-        t = max(w["t"], floor)
-        if len(onsets):
-            near = float(onsets[np.abs(onsets - w["t"]).argmin()])
-            if abs(near - w["t"]) <= tolerance and near >= floor:
-                t = near
-        end = max(w["t"] + w["d"], t + 0.05)
-        out.append({**w, "t": round(t, 3), "d": round(end - t, 3)})
-        floor = t + 0.02  # words keep their order
-    return out
-
-
-def lrc_windows(synced, lines, slack=4.0):
-    """Rough positions from line-synced lyrics ("[01:02.50] a line"): each word of a line within
-    `slack` seconds of that line's slot. None when the synced text is not these same lines."""
-    timed = []
-    for raw in synced.splitlines():
-        m = re.match(r"\s*\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)", raw)
-        if m and tokenize(m[3]):
-            timed.append((int(m[1]) * 60 + float(m[2]), [_norm(t) for t in tokenize(m[3])]))
-    if [t[1] for t in timed] != [[_norm(w) for w in line] for line in lines]:
-        return None
-    out = []
-    for k, (t, toks) in enumerate(timed):
-        end = timed[k + 1][0] if k + 1 < len(timed) else t + 15
-        out += [(t - slack, end + slack)] * len(toks)
-    return out
+    """The words to sing in each line of a lyrics text; section labels and pasted site boilerplate are dropped."""
+    lines = []
+    for raw in text.splitlines():
+        line = re.sub(r"\d*Embed\s*$", "", raw)
+        if _JUNK_LINE.fullmatch(line):
+            continue
+        toks = tokenize(line)
+        if toks:
+            lines.append(toks)
+    return lines
 
 
 def align_lyrics(heard_words, text, detail=False):

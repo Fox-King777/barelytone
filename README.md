@@ -12,7 +12,7 @@ uv run python -m barelytone
 
 This starts the server and opens <http://localhost:8765> in your browser (Chrome works best). Add a song by dropping an audio file on the page or pasting a YouTube link; it opens by itself when processing finishes. Use headphones when the mic is on, otherwise the mic hears the music.
 
-The first song downloads about 2 GB of models to `~/.cache/barelytone` and `~/.cache/huggingface`. Processing a four-minute song takes roughly five minutes on an Apple Silicon Mac; after that it opens instantly from `library/`.
+The first song downloads about 800 MB of models to `~/.cache/barelytone` and `~/.cache/huggingface`. Processing a four-minute song takes roughly four minutes on an Apple Silicon Mac; after that it opens instantly from `library/`.
 
 ## What it does
 
@@ -37,8 +37,8 @@ Keys: space plays and pauses (wherever the focus is), left and right arrows seek
 | Download | `yt-dlp` (YouTube links; Spotify is not supported because its audio is DRM-protected) |
 | Stems | `audio-separator`: `htdemucs` for vocals/drums/bass/other, then a karaoke Mel-Roformer model to split lead from backing vocals |
 | Notes | `librosa.pyin` pitch track on the lead vocal, cut into notes by a Viterbi decoder over semitones (vibrato and slides do not fragment), split at vocal onsets, relative to the recording's own tuning (`barelytone/analysis.py`) |
-| Lyrics text | Real lyrics from lrclib.net / lyrics.ovh, or pasted text. `mlx-whisper` on the lead vocal (Apple Silicon only) picks between search results, rejects lyrics of a different song, and is the text of last resort |
-| Lyrics timing | Forced alignment: torchaudio's `MMS_FA` model scores every letter against the lead vocal and each word is placed where its letters sound. Each word is kept within a second of where `mlx-whisper` heard it (or inside its line's slot, for line-synced lyrics), because the aligner hears nothing in very soft passages; word starts are then snapped to the nearest note start |
+| Lyrics text | Real lyrics from lrclib.net / lyrics.ovh, or pasted text (with webpage boilerplate stripped). `mlx-whisper` on the lead vocal (Apple Silicon only) picks between search results, rejects lyrics of a different song, provides soft alignment anchors, and is the text of last resort |
+| Lyrics timing | Singing-trained contrastive alignment (`box_daliClean` from ETH's LyricsAlignment, 7.2 MB) against the full mix using `espeak-ng` IPA phonemes (`barelytone/align.py`), outputting whole words for the UI and internal syllable onsets for note cutting. Scripts outside its IPA vocabulary fall back to `mlx-whisper` / LRC timings |
 | Chords | beat-synced chroma of the instrument stem matched against chord templates, with the bass stem voting for the root and Viterbi smoothing; key by Krumhansl-Schmuckler profiles |
 | Key and speed | Rubber Band via `pedalboard`, rendered on the server per stem and cached in `library/<id>/renders/` |
 
@@ -55,7 +55,7 @@ node --test web/pitch.test.js
 
 - The first time you use a new key or speed for a song it takes about 15 seconds to render; after that it is cached. Each cached variant is roughly 80 MB.
 - Lyrics and chords are machine transcriptions and will have mistakes. Chords have no slash chords, 9ths or augmented chords. Songs processed by an older version are re-analysed the first time they are opened (about a minute).
-- Lyric timing downloads a 1.2 GB alignment model the first time a song with known lyrics is processed. It spells words in a-z only, so lyrics in other scripts fall back to the speech-recognition timings (or line timestamps). Lyrics that do not match what is sung (a chorus written once but sung three times, a skipped verse) will be mistimed around the difference; drag those words in edit mode.
+- Lyric timing downloads a 7.2 MB singing-trained alignment model (`box_daliClean`) on first use. Non-IPA scripts (such as CJK) fall back to speech-recognition timings (or line timestamps). Lyrics that do not match what is sung (a chorus written once but sung three times, unscripted ad-libs, or a skipped verse) can drift around the difference; drag those words in edit mode.
 - Songs processed before forced alignment keep their old lyric timing until you open **Fix lyrics** and press **Use these lyrics**.
 - Looking up lyrics sends the song title (the file name or video title) to lrclib.net and lyrics.ovh. Nothing else leaves your machine.
 - Downloading from YouTube is for personal practice use; check that it is allowed where you are.

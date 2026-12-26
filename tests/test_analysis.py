@@ -1,8 +1,9 @@
 import numpy as np
 
+from barelytone.align import _diagonal_align, _syllable_starts_in_word
 from barelytone.analysis import (
-    align_lyrics, beat_grid, chords_from_chroma, ctc_align, estimate_key, f0_to_notes, force_align_lyrics, lrc_windows,
-    lyric_lines, lyrics_from_lrc, snap_to_onsets, tuning_offset,
+    align_lyrics, beat_grid, chords_from_chroma, estimate_key, f0_to_notes, lyric_lines, lyrics_from_lrc,
+    tuning_offset,
 )
 
 
@@ -72,56 +73,45 @@ def test_align_lyrics_rejects_the_wrong_song_and_handles_cjk():
     assert words[1]["t"] == 1.5 and words[4]["t"] == 3.0
 
 
-VOCAB = {c: i + 1 for i, c in enumerate("abcdefghijklmnopqrstuvwxyz'")}  # column 0 is the CTC blank
+def test_syllable_starts_in_word_handles_diphthongs_and_multisyllables():
+    # "time" (t a ɪ m): diphthong a+ɪ is one vowel cluster -> 1 syllable
+    assert np.allclose(_syllable_starts_in_word(["t", "a", "ɪ", "m"], [(10, 12), (12, 16), (16, 20), (20, 22)], fps=100.0), [0.06])
+    # "moonlight" (m uː n l a ɪ t): two vowel clusters -> word start + 'l' consonant onset before second vowel
+    starts = _syllable_starts_in_word(
+        ["m", "uː", "n", "l", "a", "ɪ", "t"],
+        [(100, 105), (105, 120), (120, 125), (125, 130), (130, 145), (145, 155), (155, 160)],
+        fps=100.0,
+    )
+    assert len(starts) == 2 and abs(starts[0] - 0.96) < 1e-6 and abs(starts[1] - 1.21) < 1e-6
 
 
-def sung(events, frames):
-    """Fake aligner output: silence, except the given letters at the given frames (3 frames each)."""
-    em = np.full((frames, len(VOCAB) + 1), -8.0)
-    em[:, 0] = -0.01
-    for frame, letter in events:
-        em[frame:frame + 3, 0] = -8.0
-        em[frame:frame + 3, VOCAB[letter]] = -0.01
-    return em
+def test_diagonal_align_skips_gaps_and_soft_anchor_breaks_repetition_ties():
+    # Two identical peaks (e.g. a repeated chorus) at frames 10 and 40 with a gap between them
+    S = np.full((2, 60), 0.1, dtype=np.float32)
+    S[0, 10] = S[1, 12] = 0.9
+    S[0, 40] = S[1, 42] = 0.9
+    # Soft 0.7x mask preferring frames [35, 50) picks the second repetition cleanly
+    mask = np.full_like(S, 0.7)
+    mask[:, 35:50] = 1.0
+    spans = _diagonal_align(S * mask)
+    assert [a for a, _ in spans] == [40, 42]
+    # A strong unanchored match (0.9 vs 0.1) still beats a wrong soft window (0.9*0.7=0.63 > 0.1)
+    S_unique = np.full((2, 60), 0.1, dtype=np.float32)
+    S_unique[0, 10] = S_unique[1, 12] = 0.9
+    assert [a for a, _ in _diagonal_align(S_unique * mask)] == [10, 12]
 
 
-def test_ctc_align_places_tokens_where_they_sound():
-    em = sung([(10, "h"), (14, "i"), (40, "y"), (44, "o")], 60)
-    spans, fit = ctc_align(em, [VOCAB[c] for c in "hiyo"])
-    assert [s[0] for s in spans] == [10, 14, 40, 44] and fit > -0.1
-    assert ctc_align(em[:3], [1, 2, 3, 4]) is None  # more tokens than frames
-    # a window keeps a token out of the place it would otherwise take
-    twice = sung([(10, "h"), (40, "h")], 60)
-    assert ctc_align(twice, [VOCAB["h"]])[0][0][0] in (10, 40)
-    assert ctc_align(twice, [VOCAB["h"]], windows=[(30, 59)])[0][0][0] == 40
-
-
-def test_force_align_lyrics_times_words_and_skips_unwritten_singing():
-    # "oh" is sung between the lines but is not in the text; "na na" after the last line is not either
-    em = sung([(10, "h"), (14, "i"), (30, "y"), (34, "o"), (60, "o"), (64, "h"), (90, "g"), (94, "o"), (120, "n"), (124, "a"), (130, "n"), (134, "a")], 150)
-    words, fit, word_fits = force_align_lyrics(em, 0.02, lyric_lines("[Verse]\nHi yo\nGo!"), VOCAB)
-    assert [(w["w"], w["t"]) for w in words] == [("Hi", 0.2), ("yo", 0.6), ("Go!", 1.8)]
-    assert [bool(w.get("nl")) for w in words] == [True, False, True]
-    assert fit > -0.1 and min(word_fits) > -0.1
-    # a word that is not sung there scores badly; one that cannot be spelled is tucked in after its neighbour
-    words, _, word_fits = force_align_lyrics(em, 0.02, [["Hi", "zz", "2", "yo"]], VOCAB)
-    assert word_fits[1] < -5 and words[1]["t"] <= words[2]["t"] <= words[3]["t"] == 0.6
-    assert force_align_lyrics(em, 0.02, lyric_lines("你好 世界"), VOCAB) is None  # not this aligner's alphabet
-    # rough positions that contradict the recording are dropped instead of failing
-    assert force_align_lyrics(em, 0.02, [["Hi"], ["yo"]], VOCAB, windows=[(2.0, 2.5), (0.0, 0.1)])[0][0]["t"] == 0.2
-
-
-def test_snap_to_onsets_moves_only_nearby_words_and_keeps_order():
-    words = [{"t": 1.05, "d": 0.3, "w": "a"}, {"t": 1.08, "d": 0.2, "w": "b"}, {"t": 3.0, "d": 0.2, "w": "c", "nl": True}]
-    out = snap_to_onsets(words, [1.0, 2.5])
-    assert [w["t"] for w in out] == [1.0, 1.08, 3.0] and out[0]["d"] == 0.35 and out[2]["nl"]
-    assert snap_to_onsets(words, []) == words
-
-
-def test_lrc_windows_need_the_same_lines():
-    lines = lyric_lines("Hello there\nWorld")
-    assert lrc_windows("[00:10.00] Hello there\n[00:20.00] World", lines, slack=2) == [(8.0, 22.0), (8.0, 22.0), (18.0, 37.0)]
-    assert lrc_windows("[00:10.00] Hello\n[00:20.00] World", lines) is None
+def test_lyric_lines_drops_section_headers_and_site_boilerplate():
+    text = (
+        "12 Contributors\n"
+        "[Verse 1]\n"
+        "Hello moonlight\n"
+        "You might also like\n"
+        "See Artist Live\n"
+        "Get tickets as low as $42\n"
+        "Goodnight world123Embed\n"
+    )
+    assert lyric_lines(text) == [["Hello", "moonlight"], ["Goodnight", "world"]]
 
 
 def test_lyrics_from_lrc_spreads_words_over_each_line():

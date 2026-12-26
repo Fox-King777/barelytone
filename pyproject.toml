@@ -4,12 +4,13 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "audio-separator[cpu]>=0.49.2",
+    "espeakng-loader>=0.2.4",
     "fastapi>=0.168.4",
     "librosa>=0.11.0",
     "mlx-whisper>=0.4.3 ; sys_platform == 'darwin'",
     "pedalboard>=0.9.26",
+    "phonemizer>=3.3.0",
     "python-multipart>=0.0.37",
-    "torchaudio>=2.11.1",
     "uvicorn[standard]>=0.58.0",
     "yt-dlp[default]>=2026.12.12",
 ]
