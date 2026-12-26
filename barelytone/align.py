@@ -103,7 +103,7 @@ def _load_model(models_dir: Path):
         tmp = ckpt.with_suffix(".tmp")
         urllib.request.urlretrieve(CKPT_URL, tmp)
         tmp.replace(ckpt)
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     model = _SimilarityModel()
     sd = torch.load(ckpt, map_location="cpu", weights_only=False)
     model.load_state_dict({k.replace(".module.", "."): v for k, v in sd.items()})

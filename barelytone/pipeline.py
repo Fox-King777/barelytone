@@ -18,6 +18,7 @@ STEMS = ["lead", "backing", "drums", "bass", "other"]
 MODELS = Path.home() / ".cache" / "barelytone" / "models"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+FASTER_WHISPER_MODEL = "large-v3-turbo"
 SR, HOP = 22050, 512
 VERSION = 5  # analysis.json format; see upgrade()
 # Web lyrics are trusted over speech recognition. This floor only throws out search results that are
@@ -218,20 +219,37 @@ def set_lyrics(d: Path, text: str):
     return analysis
 
 
+@functools.lru_cache(maxsize=1)
+def _faster_whisper():
+    import torch
+    from faster_whisper import WhisperModel
+
+    cuda = torch.cuda.is_available()
+    return WhisperModel(
+        FASTER_WHISPER_MODEL, device="cuda" if cuda else "cpu", compute_type="float16" if cuda else "int8",
+        download_root=str(MODELS / "whisper"),
+    )
+
+
 def transcribe_lyrics(y):
     import librosa
 
+    y16 = librosa.resample(y, orig_sr=SR, target_sr=16000).astype(np.float32)
     try:
         import mlx_whisper
-    except ImportError:  # not on Apple Silicon: songs still work, just without lyrics
-        return []
-    r = mlx_whisper.transcribe(
-        librosa.resample(y, orig_sr=SR, target_sr=16000), path_or_hf_repo=WHISPER_MODEL,
-        word_timestamps=True, condition_on_previous_text=False,
-    )
+    except ImportError:
+        try:
+            segs, _ = _faster_whisper().transcribe(y16, word_timestamps=True, condition_on_previous_text=False)
+            return [
+                {"t": round(float(w.start), 3), "d": round(float(w.end - w.start), 3), "w": w.word.strip()}
+                for s in segs for w in (s.words or []) if w.word.strip()
+            ]
+        except ImportError:
+            return []
+    r = mlx_whisper.transcribe(y16, path_or_hf_repo=WHISPER_MODEL, word_timestamps=True, condition_on_previous_text=False)
     return [
         {"t": round(float(w["start"]), 3), "d": round(float(w["end"] - w["start"]), 3), "w": w["word"].strip()}
-        for s in r["segments"] for w in s.get("words", [])
+        for s in r["segments"] for w in s.get("words", []) if w["word"].strip()
     ]
 
 
