@@ -142,7 +142,7 @@ def set_lyrics(sid: str, body: LyricsText):
             a = pipeline.set_lyrics(d, body.text)
         except ValueError as e:
             raise HTTPException(400, str(e))
-    return {"words": a["words"], "lyrics": a["lyrics"]}
+    return {k: a[k] for k in ("words", "lyrics", "notes", "f0", "hop", "tuning") if k in a}
 
 
 class Note(BaseModel):

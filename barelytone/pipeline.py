@@ -1,4 +1,5 @@
-"""Song processing: source audio -> stems -> notes, lyrics, chords."""
+"""Song processing: source audio -> stems -> chords/key, lyrics, notes."""
+import functools
 import json
 import logging
 import re
@@ -18,8 +19,7 @@ MODELS = Path.home() / ".cache" / "barelytone" / "models"
 KARAOKE_MODEL = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
 SR, HOP = 22050, 512
-F0_HOP = 256  # the pitch track is finer than the chord analysis: note starts land within ~12 ms
-VERSION = 4  # analysis.json format; see upgrade()
+VERSION = 5  # analysis.json format; see upgrade()
 # Web lyrics are trusted over speech recognition. This floor only throws out search results that are
 # plainly a different song (unrelated lyrics score under 0.1; the right song, even badly heard, 0.5+).
 LYRICS_MIN_MATCH = 0.2
@@ -67,24 +67,31 @@ def separate(src: Path, out: Path, step):
         raise RuntimeError(f"Separation did not produce: {missing}")
 
 
-def transcribe_notes(y):
+@functools.lru_cache(maxsize=1)
+def _pitch_detector():
+    from swift_f0 import SwiftF0
+
+    return SwiftF0(spin=False)
+
+
+def transcribe_notes(y, sr: int = SR, *, key=None, syllable_onsets=()):
     """Lead vocal -> {notes, f0, hop, tuning}. Pitches are relative to the song's own tuning."""
     import librosa
+    from swift_f0 import FRAME_PERIOD
 
-    f0, _, _ = librosa.pyin(y, fmin=librosa.note_to_hz("C2"), fmax=librosa.note_to_hz("C6"), sr=SR, hop_length=F0_HOP)
-    midi = librosa.hz_to_midi(f0)
-    # separation leaves faint bleed that pyin happily tracks; ignore near-silent frames
-    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=F0_HOP)[0]
-    n = min(len(midi), len(rms))
-    midi = midi[:n]
-    midi[rms[:n] < 0.03 * rms.max()] = np.nan
-    tuning = tuning_offset(midi)
-    midi -= tuning
-    onsets = librosa.onset.onset_detect(y=y, sr=SR, hop_length=F0_HOP, units="time", delta=0.15)
-    return {
-        "notes": f0_to_notes(midi, F0_HOP / SR, onsets=onsets), "hop": F0_HOP / SR, "tuning": tuning,
-        "f0": [None if np.isnan(m) else round(float(m), 2) for m in midi],
-    }
+    peak = float(np.abs(y).max()) if len(y) else 0.0
+    sig = y * (0.9 / peak) if peak > 1e-6 else y
+    res = _pitch_detector().detect(sig, sr, fmin=librosa.note_to_hz("C2"), fmax=librosa.note_to_hz("C6"))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        midi = np.where(res.pitch_hz > 0, librosa.hz_to_midi(res.pitch_hz), np.nan)
+    tuning = tuning_offset(midi[res.confidence >= 0.5])
+    midi = midi - tuning
+    notes = f0_to_notes(
+        midi, FRAME_PERIOD, confidence=res.confidence, loudness_db=res.loudness_db,
+        key=key, onsets=syllable_onsets,
+    )
+    f0 = [None if (c < 0.25 or np.isnan(m)) else round(float(m), 2) for m, c in zip(midi, res.confidence)]
+    return {"notes": notes, "hop": FRAME_PERIOD, "tuning": tuning, "f0": f0}
 
 
 def _get_json(url: str):
@@ -189,17 +196,24 @@ def time_lyrics(d: Path, text: str, heard: list, synced: str = "", duration: flo
 
 def set_lyrics(d: Path, text: str):
     """Replace a song's lyrics with the given text, timed to the recording; empty text goes back
-    to what speech recognition heard. Returns the updated analysis."""
+    to what speech recognition heard. Re-cuts notes using the new syllable onsets unless the user
+    has hand-edited notes. Returns the updated analysis."""
+    import librosa
+
     p = d / "analysis.json"
     analysis = json.loads(p.read_text())
     heard = analysis.get("heard", analysis["words"])
     if text.strip():
-        words, match, _ = time_lyrics(d, text, heard)
+        words, match, syllable_onsets = time_lyrics(d, text, heard)
         if not words:
             raise ValueError("No lyrics found in that text" if not lyric_lines(text) else "These lyrics could not be timed to the recording")
         analysis.update(words=words, heard=heard, lyrics={"source": "pasted", **({} if match is None else {"match": match})})
     else:
+        syllable_onsets = [w["t"] for w in heard]
         analysis.update(words=heard, heard=heard, lyrics={"source": "heard"})
+    if "auto_notes" not in analysis and (d / "stems" / "lead.flac").exists():
+        y, _ = librosa.load(d / "stems" / "lead.flac", sr=SR)
+        analysis.update(transcribe_notes(y, key=analysis.get("key"), syllable_onsets=syllable_onsets))
     _write_json(p, analysis)
     return analysis
 
@@ -248,25 +262,29 @@ def analyze(d: Path, step):
     import librosa
 
     y, _ = librosa.load(d / "stems" / "lead.flac", sr=SR)
-    step("Transcribing vocal notes")
-    analysis = {"v": VERSION, "duration": round(len(y) / SR, 3), **transcribe_notes(y)}
+    duration = round(len(y) / SR, 3)
+    step("Detecting chords and key")
+    chords, key = detect_chords(d / "stems")
     step("Listening to the words")
     heard = transcribe_lyrics(y)
     step("Looking up the lyrics and timing them")
-    analysis.update(_lyrics(d, heard, analysis["duration"]))
-    step("Detecting chords")
-    analysis["chords"], analysis["key"] = detect_chords(d / "stems")
+    lyric_data, syllable_onsets = _lyrics(d, heard, duration)
+    step("Transcribing vocal notes")
+    analysis = {
+        "v": VERSION, "duration": duration, "chords": chords, "key": key,
+        **lyric_data, **transcribe_notes(y, key=key, syllable_onsets=syllable_onsets),
+    }
     _write_json(d / "analysis.json", analysis)
 
 
-def _lyrics(d: Path, heard: list, duration: float) -> dict:
+def _lyrics(d: Path, heard: list, duration: float) -> tuple[dict, list[float]]:
     """Lyrics from the web when they exist; what speech recognition heard is the fallback."""
     found = find_lyrics(json.loads((d / "meta.json").read_text()).get("title", ""), heard)
     if found:
-        words, match, _ = time_lyrics(d, found[0]["text"], heard, found[0]["synced"], duration)
+        words, match, syllable_onsets = time_lyrics(d, found[0]["text"], heard, found[0]["synced"], duration)
         if words:
-            return {"words": words, "heard": heard, "lyrics": {**found[1], **({} if match is None else {"match": match})}}
-    return {"words": heard, "heard": heard, "lyrics": {"source": "heard"}}
+            return {"words": words, "heard": heard, "lyrics": {**found[1], **({} if match is None else {"match": match})}}, syllable_onsets
+    return {"words": heard, "heard": heard, "lyrics": {"source": "heard"}}, [w["t"] for w in heard]
 
 
 def save_edits(d: Path, notes: list | None, words: list | None):
@@ -295,17 +313,19 @@ def upgrade(d: Path):
     analysis = json.loads(p.read_text())
     if analysis.get("v", 1) < 2:  # v2: richer chords, song key
         analysis["chords"], analysis["key"] = detect_chords(d / "stems")
-    if analysis.get("v", 1) < 3:  # v3: Viterbi note segmentation, lyrics looked up online
+    if analysis.get("v", 1) < 5:  # v5: SwiftF0 + key/syllable-aware DP; ETH singing aligner
         import librosa
 
-        fresh = transcribe_notes(librosa.load(d / "stems" / "lead.flac", sr=SR)[0])
+        onsets = [w["t"] for w in analysis.get("words", [])]
+        if "auto_notes" not in analysis and analysis.get("lyrics", {}).get("source", "heard") == "heard":
+            lyric_data, onsets = _lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"])
+            analysis.update(lyric_data)
+        y, _ = librosa.load(d / "stems" / "lead.flac", sr=SR)
+        fresh = transcribe_notes(y, key=analysis.get("key"), syllable_onsets=onsets)
         if "auto_notes" in analysis:  # the notes were corrected by hand: keep those
             analysis["auto_notes"] = fresh.pop("notes")
         analysis.update(fresh)
-        analysis["heard"] = analysis["words"]
-    if analysis.get("v", 1) < 4 and analysis.get("lyrics", {}).get("source", "heard") == "heard":
-        # v4: web lyrics come first (two services, low bar); only a failed lookup keeps the transcription
-        analysis.update(_lyrics(d, analysis.get("heard", analysis["words"]), analysis["duration"]))
+        analysis.setdefault("heard", analysis["words"])
     if analysis.get("v", 1) < VERSION:
         analysis["v"] = VERSION
         _write_json(p, analysis)

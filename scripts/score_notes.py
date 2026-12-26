@@ -54,14 +54,26 @@ def vocadito_notes(track, annotator):
         return [(float(t), float(d), 69 + 12 * np.log2(float(hz) / 440)) for t, hz, d in csv.reader(f) if float(hz) > 0]
 
 
-def transcribe(path):
+def transcribe(path, *, key=None, syllable_onsets=(), relative=False):
     import librosa
 
     from barelytone import pipeline
 
     y, _ = librosa.load(path, sr=pipeline.SR)
-    r = pipeline.transcribe_notes(y)
-    return [(n["t"], n["d"], n["midi"] + r["tuning"]) for n in r["notes"]]
+    r = pipeline.transcribe_notes(y, key=key, syllable_onsets=syllable_onsets)
+    shift = 0.0 if relative else r["tuning"]
+    return [(n["t"], n["d"], n["midi"] + shift) for n in r["notes"]]
+
+
+def off_key_pct(notes, key):
+    from barelytone.analysis import _SCALES
+
+    if not key or key.get("mode") not in _SCALES or not notes:
+        return 0.0
+    scale = _SCALES[key["mode"]]
+    tot = sum(d for _, d, _ in notes)
+    off = sum(d for _, d, m in notes if (int(round(m)) - key["tonic"]) % 12 not in scale)
+    return 100.0 * off / max(tot, 1e-9)
 
 
 def main():
@@ -84,12 +96,31 @@ def main():
     else:
         print(f"vocadito not found in {VOCADITO} (see the top of this file)")
 
+    from barelytone import pipeline
+    from barelytone.align import align_audio
+
     for p in sorted((ROOT / "library").glob("*/analysis.json")):
         a = json.loads(p.read_text())
         if a.get("auto_notes") and a["auto_notes"] != a["notes"]:
             as_tuples = lambda notes: [(n["t"], n["d"], n["midi"]) for n in notes]  # noqa: E731
-            print(f"library song {p.parent.name} (hand-corrected, {len(a['notes'])} notes)")
-            row("  stored automatic notes vs yours", scores(as_tuples(a["auto_notes"]), as_tuples(a["notes"])))
+            ref = as_tuples(a["notes"])
+            key = a.get("key")
+            lines, cur = [], []
+            for w in a.get("words", []):
+                if w.get("nl") and cur:
+                    lines.append(cur)
+                    cur = []
+                cur.append(w["w"])
+            if cur:
+                lines.append(cur)
+            src = p.parent / "source.flac"
+            aligned = align_audio(src if src.exists() else p.parent / "stems" / "lead.flac", lines, pipeline.MODELS) if lines else None
+            onsets = aligned[1] if aligned else [w["t"] for w in a.get("words", [])]
+            live = transcribe(p.parent / "stems" / "lead.flac", key=key, syllable_onsets=onsets, relative=True)
+            print(f"library song {p.parent.name} (hand-corrected, {len(ref)} notes, off-key ref={off_key_pct(ref, key):.1f}% live={off_key_pct(live, key):.1f}%)")
+            row("  stored automatic notes vs yours", scores(as_tuples(a["auto_notes"]), ref))
+            row("  new pipeline vs yours", scores(live, ref))
+            print(f"    note counts: ref={len(ref)}  old={len(a['auto_notes'])}  new={len(live)}")
 
 
 if __name__ == "__main__":

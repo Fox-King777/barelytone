@@ -5,6 +5,7 @@ import re
 import numpy as np
 
 NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+_SCALES = {"major": {0, 2, 4, 5, 7, 9, 11}, "minor": {0, 2, 3, 5, 7, 8, 10}}
 
 
 def tuning_offset(midi):
@@ -19,67 +20,152 @@ def tuning_offset(midi):
     return round(float(offsets[int(np.argmin(spread))]), 2) + 0.0  # + 0.0: no "-0.0"
 
 
-def f0_to_notes(midi, hop_s, min_dur=0.1, onsets=(), switch_s=0.06):
+def _best_pitch(m, w, states, key_pen):
+    err = np.minimum(np.abs(m[:, None] - states[None, :]), 2.0) * w[:, None]
+    return int(states[int((err.sum(axis=0) + key_pen * w.sum()).argmin())])
+
+
+def f0_to_notes(
+    midi, hop_s, *, confidence=None, loudness_db=None, key=None, onsets=(),
+    pitch_hold_s=0.08, key_penalty=0.15, min_dur=0.08, voicing_thresh=0.25,
+):
     """Segment a per-frame pitch track (float MIDI, NaN = unvoiced) into notes.
 
-    Each voiced stretch is decoded with Viterbi over semitone states: leaving a note costs
-    `switch_s` seconds' worth of one-semitone error, so vibrato and pitch hovering between two
-    semitones stay one note and a slide becomes one step instead of a staircase.
-    onsets: times (s) where the singer re-articulates; a held pitch is split there.
-    """
-    midi = np.asarray(midi, float).copy()
-    idx = np.flatnonzero(~np.isnan(midi))
-    for a, b in zip(idx[:-1], idx[1:]):  # bridge 1-2 frame dropouts inside a held note
-        if 1 < b - a <= 3 and abs(midi[a] - midi[b]) < 1:
-            midi[a + 1:b] = np.linspace(midi[a], midi[b], b - a + 1)[1:-1]
-    voiced = ~np.isnan(midi)
-    switch = switch_s / hop_s
-    segs = []  # [start frame, end frame, pitch]
-    edges = np.flatnonzero(np.diff(np.r_[0, voiced.astype(int), 0]))
-    for s, e in zip(edges[::2], edges[1::2]):
-        x = midi[s:e]
-        states = np.arange(int(np.floor(x.min())), int(np.ceil(x.max())) + 1)
-        cost = np.minimum((x[:, None] - states[None, :]) ** 2, 4.0)
-        back = np.zeros(cost.shape, dtype=int)
-        total = cost[0].copy()
-        for i in range(1, len(x)):
-            best = int(total.argmin())
-            stay = total <= total[best] + switch
-            back[i] = np.where(stay, np.arange(len(states)), best)
-            total = np.where(stay, total, total[best] + switch) + cost[i]
-        path = np.zeros(len(x), dtype=int)
-        path[-1] = int(total.argmin())
-        for i in range(len(x) - 1, 0, -1):
-            path[i - 1] = back[i, path[i]]
-        cuts = [0, *(np.flatnonzero(np.diff(path)) + 1), len(x)]
-        segs += [[s + a, s + b, int(states[path[a]])] for a, b in zip(cuts[:-1], cuts[1:])]
+    Uses exact dynamic programming over integer semitones + gaps (adapted from SwiftF0's
+    `segment_notes`):
+    - offpitch = c * min(|m - mu|, 2) + out-of-key soft penalty
+    - unvoiced = -ln(c / (1 - c)) shifted so `voicing_thresh` is neutral (handles quiet separated vocals)
+    - quiet = dB below the local loudness plateau (64 ms on both sides, 3 dB margin)
+    - beta = pitch_hold_s / hop_s penalty per new note
 
-    # a too-short note is an ornament or the slide into its neighbour: fold it in, or drop it if it stands alone
-    short = lambda seg: (seg[1] - seg[0]) * hop_s < min_dur  # noqa: E731
+    When `onsets` (syllable start times) are provided, held pitches spanning multiple syllables
+    are split at the subsequent syllable onsets (snapping to a nearby loudness dip within 50 ms)
+    and tiny ±1-semitone ornaments inside a syllable are folded into their longer neighbour.
+    """
+    m = np.asarray(midi, float)
+    n = len(m)
+    valid = np.isfinite(m) & (m > 0)
+    if not valid.any():
+        return []
+    m_clean = np.where(valid, m, 0.0)
+    if confidence is None:
+        w = np.where(valid, 0.95, 0.05)
+        q = -np.log(w / (1.0 - w))
+    else:
+        raw_c = np.where(valid, np.clip(np.asarray(confidence, float), 0.0, 1.0), 0.0)
+        cc = np.clip(raw_c, 0.01, 0.99)
+        logit = np.log(cc / (1.0 - cc)) - np.log(voicing_thresh / (1.0 - voicing_thresh))
+        w = np.where(valid, 1.0 / (1.0 + np.exp(-logit)), 0.0)
+        q = -logit
+    if loudness_db is not None:
+        level = np.asarray(loudness_db, float)
+        half = max(1, int(round(0.064 / hop_s)))
+        pad = np.pad(level, half, mode="symmetric")
+        left = np.maximum.reduce([pad[j:j + n] for j in range(half + 1)])
+        right = np.maximum.reduce([pad[half + j:half + j + n] for j in range(half + 1)])
+        q = q + np.maximum(0.0, np.minimum(left, right) - level - 10.0 * np.log10(2.0))
+    else:
+        level = None
+
+    states = np.arange(int(np.floor(m[valid].min())), int(np.ceil(m[valid].max())) + 1)
+    if key and key.get("mode") in _SCALES:
+        scale = _SCALES[key["mode"]]
+        tonic = int(key["tonic"])
+        key_pen = np.array([0.0 if (int(s) - tonic) % 12 in scale else key_penalty for s in states])
+    else:
+        key_pen = np.zeros(len(states))
+
+    beta = pitch_hold_s / hop_s
+    vn = np.full(len(states), np.inf)
+    note_start = np.zeros(len(states), dtype=np.intp)
+    back = np.zeros(n + 1, dtype=np.intp)
+    kind = np.full(n + 1, -1, dtype=np.intp)
+    work = np.empty(len(states))
+    best = 0.0
+    for t in range(n):
+        start = best + beta
+        new = start < vn
+        note_start[new] = t
+        np.minimum(vn, start, out=vn)
+        np.subtract(states, m_clean[t], out=work)
+        np.abs(work, out=work)
+        np.minimum(work, 2.0, out=work)
+        work += key_pen
+        work *= w[t]
+        work += q[t]
+        vn += work
+        j = int(np.argmin(vn))
+        if vn[j] < best:
+            best = float(vn[j])
+            back[t + 1] = note_start[j]
+            kind[t + 1] = j
+        else:
+            back[t + 1] = t
+
+    segs = []  # [start_frame, end_frame, pitch_midi]
+    b = n
+    while b > 0:
+        a = int(back[b])
+        if kind[b] >= 0:
+            segs.append([a, b, int(states[kind[b]])])
+        b = a
+    segs.reverse()
+
+    # Drop isolated micro-blips; fold short ±1-semitone scoops/ornaments into their longer neighbour
+    min_f = max(1, int(round(min_dur / hop_s)))
+    onset_frames = [int(round(o / hop_s)) for o in sorted(onsets)]
+    near_onset = lambda f: any(abs(f - of) <= max(2, int(round(0.05 / hop_s))) for of in onset_frames)  # noqa: E731
     kept = []
     for k, seg in enumerate(segs):
-        nxt = segs[k + 1] if k + 1 < len(segs) else None
-        if not short(seg):
+        dur = seg[1] - seg[0]
+        if dur >= min_f:
             kept.append(seg)
-        elif nxt and nxt[0] == seg[1]:
-            nxt[0] = seg[0]
-        elif kept and kept[-1][1] == seg[0]:
-            kept[-1][1] = seg[1]
-    notes = []
-    for s, e, pitch in kept:
-        if notes and notes[-1][2] == pitch and notes[-1][1] == s:
-            notes[-1][1] = e
+            continue
+        prev = kept[-1] if kept and kept[-1][1] == seg[0] else None
+        nxt = segs[k + 1] if k + 1 < len(segs) and segs[k + 1][0] == seg[1] else None
+        # absorb short ornament into an adjacent ±1-semitone neighbour unless it starts a new syllable
+        cands = [nb for nb in (prev, nxt) if nb is not None and abs(nb[2] - seg[2]) <= 1]
+        if cands and not near_onset(seg[0]):
+            target = max(cands, key=lambda nb: nb[1] - nb[0])
+            if target is prev:
+                prev[1] = seg[1]
+            else:
+                nxt[0] = seg[0]
+        elif prev or nxt:
+            # short note jumping >1 semitone: keep if it's on a syllable onset or >= 50 ms
+            if near_onset(seg[0]) or dur * hop_s >= 0.05:
+                kept.append(seg)
+
+    # Merge identical adjacent pitches created by folding
+    merged = []
+    for seg in kept:
+        if merged and merged[-1][2] == seg[2] and merged[-1][1] == seg[0]:
+            merged[-1][1] = seg[1]
         else:
-            notes.append([s, e, pitch])
+            merged.append(seg)
+
+    # Split held notes that span multiple syllables (never split on the note's own first syllable)
+    min_split_f = max(min_f, int(round(0.14 / hop_s)))
+    lead_f = int(round(0.15 / hop_s))
+    snap_r = max(1, int(round(0.05 / hop_s)))
     out = []
-    for s, e, pitch in notes:
-        t0, t1 = float(s * hop_s), float(e * hop_s)
-        cuts = [t0]
-        for o in onsets:
-            if o - cuts[-1] >= min_dur and t1 - o >= min_dur:
-                cuts.append(float(o))
-        for a, b in zip(cuts, [*cuts[1:], t1]):
-            out.append({"t": round(a, 3), "d": round(b - a, 3), "midi": pitch})
+    for a, b, pitch in merged:
+        inside = [of for of in onset_frames if a - lead_f <= of <= b - min_split_f]
+        cuts = [a]
+        for of in inside[1:]:
+            if of - cuts[-1] >= min_split_f and b - of >= min_split_f:
+                c = of
+                if level is not None:
+                    lo_f, hi_f = max(cuts[-1] + min_split_f, of - snap_r), min(b - min_split_f, of + snap_r)
+                    if hi_f >= lo_f:
+                        c = lo_f + int(np.argmin(level[lo_f:hi_f + 1]))
+                cuts.append(c)
+        if len(cuts) == 1:
+            out.append({"t": round(a * hop_s, 3), "d": round((b - a) * hop_s, 3), "midi": pitch})
+        else:
+            for s0, s1 in zip(cuts, [*cuts[1:], b]):
+                p = _best_pitch(m_clean[s0:s1], w[s0:s1], states, key_pen) if valid[s0:s1].any() else pitch
+                out.append({"t": round(s0 * hop_s, 3), "d": round((s1 - s0) * hop_s, 3), "midi": p})
     return out
 
 

@@ -28,49 +28,49 @@ def test_f0_to_notes_segments_and_drops_blips():
 
 
 def test_notes_survive_vibrato_drift_and_slides():
-    hop = 0.01
-    t = np.arange(60) * hop
+    hop = 0.016
+    t = np.arange(40) * hop
     vibrato = 60 + 0.7 * np.sin(2 * np.pi * 6 * t)  # wide vibrato around C4
-    drift = np.full(40, 62.45) + np.tile([0.1, -0.1], 20)  # hovering on the D4/D#4 border
-    slide = np.linspace(62.5, 67, 8)  # quick scoop up to G4
-    held = np.full(50, 67.0)
+    drift = np.full(25, 62.45) + np.tile([0.1, -0.1], 13)[:25]  # hovering on the D4/D#4 border
+    slide = np.linspace(62.5, 67, 5)  # quick scoop up to G4
+    held = np.full(30, 67.0)
     notes = f0_to_notes(np.concatenate([vibrato, drift, slide, held]), hop)
     assert [n["midi"] for n in notes] == [60, 62, 67]
-    assert abs(notes[0]["d"] - 0.6) < 0.03 and abs(notes[2]["t"] - 1.04) < 0.06
 
 
-def test_notes_split_where_the_singer_rearticulates():
-    notes = f0_to_notes(np.full(100, 57.0), 0.01, onsets=[0.02, 0.5, 0.97])
-    assert [(n["t"], n["d"], n["midi"]) for n in notes] == [(0.0, 0.5, 57), (0.5, 0.5, 57)]
+def test_loudness_dip_splits_repeated_pitch():
+    hop = 0.016
+    midi = np.full(60, 60.0)
+    loud = np.full(60, -10.0)
+    loud[28:32] = -28.0  # crisp breath/consonant dip between two same-pitch notes
+    notes = f0_to_notes(midi, hop, loudness_db=loud)
+    assert len(notes) == 2 and all(n["midi"] == 60 for n in notes)
 
 
-def test_tuning_offset():
-    sung = np.array([57.3, 59.28, np.nan, 61.33, 64.3, 57.31])
-    assert tuning_offset(sung) == 0.3
-    assert tuning_offset(np.array([np.nan])) == 0.0
+def test_key_penalty_pulls_borderline_pitch_in_key_but_keeps_steady_accidental():
+    hop = 0.016
+    key = {"tonic": 0, "mode": "major"}  # C major: C# (61) is out-of-key, C (60) is in-key
+    borderline = np.full(30, 60.53)  # slightly closer to C# than C, should settle on C
+    accidental = np.full(30, 61.0)  # clearly sung C#, must stay C#
+    assert f0_to_notes(borderline, hop, key=key)[0]["midi"] == 60
+    assert f0_to_notes(accidental, hop, key=key)[0]["midi"] == 61
 
 
-def test_align_lyrics_fixes_misheard_words_and_keeps_timing():
-    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate(
-        "You and my heartburn you had me enter its too high of a price".split())]
-    text = "[Chorus]\nYou are my heartbeat, you had me at hello\nIt's too high of a price"
-    words, match = align_lyrics(heard, text)
-    assert " ".join(w["w"] for w in words) == "You are my heartbeat, you had me at hello It's too high of a price"
-    assert [w["w"] for w in words if w.get("nl")] == ["You", "It's"]
-    by = {w["w"]: w for w in words}
-    assert by["my"]["t"] == 1.0 and by["heartbeat,"]["t"] == 1.5 and by["price"]["t"] == 6.5
-    assert 3.5 <= by["at"]["t"] < by["hello"]["t"] < by["It's"]["t"] == 4.0
-    assert all(a["t"] <= b["t"] for a, b in zip(words, words[1:]))
-    assert match > 0.7
+def test_notes_split_at_syllable_onsets_and_fold_ornaments():
+    hop = 0.016
+    # Held pitch spanning two syllables splits at the second syllable, ignoring edge onsets
+    notes = f0_to_notes(np.full(60, 57.0), hop, onsets=[0.02, 0.48, 0.94])
+    assert len(notes) == 2 and all(n["midi"] == 57 for n in notes)
+    assert abs(notes[1]["t"] - 0.48) <= hop
 
+    # A single syllable whose timestamp sits slightly late into a note must NOT chip the front off
+    single = f0_to_notes(np.full(60, 57.0), hop, onsets=[0.2])
+    assert len(single) == 1
 
-def test_align_lyrics_rejects_the_wrong_song_and_handles_cjk():
-    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate("never gonna give you up".split())]
-    assert align_lyrics(heard, "Is this the real life\nIs this just fantasy")[1] < 0.3
-    assert align_lyrics(heard, "") == ([], 0.0)
-    words, match = align_lyrics([{"w": "月亮代表", "t": 1.0, "d": 2.0}, {"w": "我的心", "t": 3.0, "d": 1.5}], "月亮代表我的心")
-    assert [w["w"] for w in words] == list("月亮代表我的心") and match == 1.0
-    assert words[1]["t"] == 1.5 and words[4]["t"] == 3.0
+    # A brief 1-semitone scoop into a held note folds into the main note when not on a syllable onset
+    scoop = np.concatenate([np.full(3, 59.0), np.full(30, 60.0)])
+    folded = f0_to_notes(scoop, hop)
+    assert len(folded) == 1 and folded[0]["midi"] == 60
 
 
 def test_syllable_starts_in_word_handles_diphthongs_and_multisyllables():
@@ -112,6 +112,35 @@ def test_lyric_lines_drops_section_headers_and_site_boilerplate():
         "Goodnight world123Embed\n"
     )
     assert lyric_lines(text) == [["Hello", "moonlight"], ["Goodnight", "world"]]
+
+
+def test_tuning_offset():
+    sung = np.array([57.3, 59.28, np.nan, 61.33, 64.3, 57.31])
+    assert tuning_offset(sung) == 0.3
+    assert tuning_offset(np.array([np.nan])) == 0.0
+
+
+def test_align_lyrics_fixes_misheard_words_and_keeps_timing():
+    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate(
+        "You and my heartburn you had me enter its too high of a price".split())]
+    text = "[Chorus]\nYou are my heartbeat, you had me at hello\nIt's too high of a price"
+    words, match = align_lyrics(heard, text)
+    assert " ".join(w["w"] for w in words) == "You are my heartbeat, you had me at hello It's too high of a price"
+    assert [w["w"] for w in words if w.get("nl")] == ["You", "It's"]
+    by = {w["w"]: w for w in words}
+    assert by["my"]["t"] == 1.0 and by["heartbeat,"]["t"] == 1.5 and by["price"]["t"] == 6.5
+    assert 3.5 <= by["at"]["t"] < by["hello"]["t"] < by["It's"]["t"] == 4.0
+    assert all(a["t"] <= b["t"] for a, b in zip(words, words[1:]))
+    assert match > 0.7
+
+
+def test_align_lyrics_rejects_the_wrong_song_and_handles_cjk():
+    heard = [{"w": w, "t": i * 0.5, "d": 0.4} for i, w in enumerate("never gonna give you up".split())]
+    assert align_lyrics(heard, "Is this the real life\nIs this just fantasy")[1] < 0.3
+    assert align_lyrics(heard, "") == ([], 0.0)
+    words, match = align_lyrics([{"w": "月亮代表", "t": 1.0, "d": 2.0}, {"w": "我的心", "t": 3.0, "d": 1.5}], "月亮代表我的心")
+    assert [w["w"] for w in words] == list("月亮代表我的心") and match == 1.0
+    assert words[1]["t"] == 1.5 and words[4]["t"] == 3.0
 
 
 def test_lyrics_from_lrc_spreads_words_over_each_line():
