@@ -2,9 +2,23 @@
 
 A local practice tool for learning to sing a song. Give it an audio file or a YouTube link; it splits the song into stems, transcribes the vocal melody, lyrics and chords, and shows them on a piano roll with your live microphone pitch drawn on top.
 
-## Run
+![Barelytone screenshot](docs/screenshot.png)
 
-Needs [uv](https://docs.astral.sh/uv/), `ffmpeg` (`brew install ffmpeg`) and, for YouTube links, `node` or `deno`.
+## Setup & Run
+
+On macOS or Linux, clone the repo and run the setup script:
+
+```sh
+git clone https://github.com/Fox-King777/barelytone.git
+cd barelytone
+./setup.sh
+```
+
+`setup.sh` checks for [uv](https://docs.astral.sh/uv/) and `ffmpeg` (installing them when Homebrew or `curl` is available), warns if neither `node` nor `deno` is installed (needed only for YouTube links), and sets up the Python environment with `uv sync`.
+
+On Windows (or to set up manually), install [uv](https://docs.astral.sh/uv/), `ffmpeg` (`winget install Gyan.FFmpeg`), and optionally `node` or `deno`, then run `uv sync`.
+
+Start Barelytone:
 
 ```sh
 uv run python -m barelytone
@@ -20,15 +34,15 @@ The first song downloads about 800 MB of models to `~/.cache/barelytone` and `~/
 - **Piano roll**: vocal notes labelled with scientific pitch names (F2, C4), the singer's pitch curve behind them, lyrics underneath and chords on top, all on one time axis.
 - **Lyrics**: the line being sung is shown large above the roll, word by word, with the next line under it. The real lyrics are looked up online (lrclib.net and lyrics.ovh) by song title and used as they are, then timed to the recording word by word (see below). What speech recognition heard is shown only as the fallback when no lyrics are found. **Fix lyrics** lets you search by title and artist, or paste or correct the lyrics yourself; applying them re-times them, which replaces any timing you dragged by hand.
 - **Chords and key**: major, minor, 7, maj7, m7, sus2, sus4 and dim chords, plus the song's key; both follow the transposition and are spelled with flats in flat keys.
-- **Live pitch**: your voice is drawn over the target line, green when it matches the note in the right octave, yellow when it does not.
+- **Live pitch**: your voice is drawn over the target line, blue when it matches the note in the right octave, muted red when it does not.
 - **Key**: shift the whole song by semitones or octaves without changing tempo. **Target octave** moves only the notes and guide melody, for singing a song an octave away from the original singer.
 - **Edit notes & lyrics** (`E`): fix the guide by hand. Drag a note to move it in time or pitch, drag its ends to resize, drag on empty space to draw a new one, select one and press Delete to remove it or the up/down arrows to change its pitch. Drag a lyric word along the bottom strip to retime it (hold Option/Alt to move its whole line), or drag the right end of the bar above it to change how long it lasts; click a word and press Delete to remove it; double-click a word to retype it, or an empty spot in the lyric strip to type new words there. Undo with Cmd/Ctrl+Z; edits save by themselves and the automatic notes can be restored.
 - **Fit song to my range**: one button picks the key and target octave that put the most of the melody inside your range. Key, target octave and speed are remembered per song.
-- **Practice**: A-B loop (buttons, shift-drag on the roll, or `L` to loop the current lyric line), a seek bar, pitch-preserving speed, a guide melody synth, your comfortable range shaded on the roll (notes outside it turn orange), record a take and A/B it against the original vocal.
+- **Practice**: A-B loop (buttons, shift-drag on the roll, or `L` to loop the current lyric line), a seek bar, pitch-preserving speed, a guide melody synth, your comfortable range shaded on the roll (notes outside it are outlined in dashed red), record a take and A/B it against the original vocal, and switch between three themes (**ORBIT**, **Dark**, **oto.**) in Setup (`⚙`).
 
 Swipe sideways on the roll to scroll through the song and pinch to zoom. The original singer's pitch is drawn as a line over the notes.
 
-Keys: space plays and pauses (wherever the focus is), left and right arrows seek five seconds, `E` toggles edit mode, `L` loops the current lyric line, `Esc` clears the loop.
+Keys: space plays and pauses (wherever the focus is), left and right arrows seek five seconds, `E` toggles edit mode, `L` loops the current lyric line, `B` toggles the song library, `M` toggles the mixer, `?` opens the shortcuts guide, `Esc` clears the loop.
 
 ## How it works
 
@@ -48,7 +62,7 @@ The frontend in `web/` is plain JavaScript with no build step.
 
 ```sh
 uv run python -m pytest
-node --test web/pitch.test.js
+node --test web/*.test.js
 ```
 
 ## Limits
